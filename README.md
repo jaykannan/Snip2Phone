@@ -2,7 +2,7 @@
 
 A Rust prototype for capturing the primary display with `Ctrl+Shift+S`, creating a short-lived Wi-Fi share, and letting a phone download the captured image from a local web page.
 
-> **Status: early MVP, Linux-first.** The repository builds against a portable capture and hotkey layer, but hotspot creation is currently implemented only for Linux + NetworkManager. Windows/macOS hotspot control, native QR presentation, automatic captive-portal interception, region selection, packaging, and end-to-end phone testing are not implemented. The Windows x64 steps in [Windows testing](docs/WINDOWS_TESTING.md) validate compilation and limited desktop behavior only; the Windows share flow intentionally stops because hotspot creation is unsupported. Do not treat this as a finished cross-platform app yet.
+> **Status: early MVP, Linux-first.** The repository builds against a portable capture and hotkey layer, but hotspot creation is currently implemented only for Linux + NetworkManager. Windows/macOS hotspot control, native QR presentation, automatic captive-portal interception, region selection, packaging, and end-to-end phone testing are not implemented. The [Windows x64](docs/WINDOWS_TESTING.md) and [macOS](docs/MACOS_TESTING.md) guides validate compilation and limited desktop behavior only; sharing stops because hotspot creation is unsupported. Do not treat this as a finished cross-platform app yet.
 
 ## What works in this prototype
 
@@ -51,7 +51,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-See [architecture](docs/ARCHITECTURE.md), [platform support](docs/PLATFORM_SUPPORT.md), [security notes](docs/SECURITY.md), [test instructions](docs/TESTING.md), [roadmap](docs/ROADMAP.md), and [contributing](CONTRIBUTING.md).
+See [architecture](docs/ARCHITECTURE.md), [platform support](docs/PLATFORM_SUPPORT.md), [security notes](docs/SECURITY.md), [test instructions](docs/TESTING.md), [Windows x64 test guide](docs/WINDOWS_TESTING.md), [macOS test guide](docs/MACOS_TESTING.md), [roadmap](docs/ROADMAP.md), and [contributing](CONTRIBUTING.md).
 
 ## License
 
