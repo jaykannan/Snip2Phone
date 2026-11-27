@@ -1,6 +1,22 @@
-use axum::{Router, extract::State, http::header, response::Html, routing::get};
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod ui;
+#[cfg(target_os = "linux")]
+use std::process::Command;
+#[cfg(target_os = "windows")]
+mod windows_hotspot;
+
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::header,
+    middleware::{self, Next},
+    response::{Html, Redirect},
+    routing::get,
+};
 use image::ImageFormat;
-use qrcode::{QrCode, render::unicode};
+use qrcode::QrCode;
+#[cfg(any(target_os = "linux", test))]
 use rand::{Rng, distr::Alphanumeric};
 use rdev::{Event, EventType, Key, listen};
 use std::{
@@ -8,7 +24,6 @@ use std::{
     io::Cursor,
     net::SocketAddr,
     path::PathBuf,
-    process::Command,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -19,17 +34,29 @@ use tokio::sync::oneshot;
 struct Share {
     bytes: Arc<Vec<u8>>,
     mime: &'static str,
+    portal_url: String,
+    ui: Arc<ui::State>,
     stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+fn wifi_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace(':', "\\:")
+        .replace('"', "\\\"")
 }
 
 fn wifi_payload(ssid: &str, password: &str) -> String {
     format!(
         "WIFI:T:WPA;S:{};P:{};;",
-        ssid.replace(['\\', ';', ',', ':', '"'], ""),
-        password.replace(['\\', ';', ',', ':', '"'], "")
+        wifi_escape(ssid),
+        wifi_escape(password)
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn random_token(len: usize) -> String {
     rand::rng()
         .sample_iter(&Alphanumeric)
@@ -39,7 +66,51 @@ fn random_token(len: usize) -> String {
 }
 
 async fn home(State(_share): State<Share>) -> Html<String> {
-    Html("<!doctype html><html><head><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta charset=utf-8><title>Snip2Phone</title><style>body{font:17px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;background:#10151d;color:#f5f7fa}img{max-width:100%;height:auto;border-radius:12px}a{display:inline-block;padding:14px 22px;background:#29b6a6;color:#001d19;border-radius:10px;text-decoration:none;font-weight:700;margin:1rem 0}</style></head><body><h1>Your clipped image</h1><img src=\"/image\" alt=\"Captured screenshot\"><br><a href=\"/download\" download=\"snip2phone.png\">Download image</a><p>After downloading, the temporary hotspot will stop automatically.</p></body></html>".to_string())
+    Html("<!doctype html><html><head><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta charset=utf-8><title>Snip2Phone</title><style>body{font:17px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;background:#10151d;color:#f5f7fa}img{max-width:100%;height:auto;border-radius:12px}a{display:inline-block;padding:14px 22px;background:#29b6a6;color:#001d19;border-radius:10px;text-decoration:none;font-weight:700;margin:1rem 0}</style></head><body><h1>Your clipped image</h1><img src=\"/image\" alt=\"Captured screenshot\"><br><a href=\"/download\" download=\"snip2phone.png\">Download image</a><p>Sharing ends automatically after downloading.</p></body></html>".to_string())
+}
+
+async fn request_log(
+    State(ui): State<Arc<ui::State>>,
+    request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let event = match request.uri().path() {
+        "/image" => "Image preview requested",
+        "/download" => "PNG download requested",
+        "/generate_204" | "/gen_204" | "/connectivitycheck/generate_204" => {
+            "Android captive-portal HTTP probe received"
+        }
+        "/hotspot-detect.html" | "/library/test/success.html" => {
+            "Apple captive-portal HTTP probe received"
+        }
+        "/connecttest.txt" | "/ncsi.txt" => "Windows connectivity HTTP probe received",
+        _ => "Image landing page requested",
+    };
+    let response = next.run(request).await;
+    ui.log(format!("{event} — HTTP {}", response.status().as_u16()));
+    response
+}
+
+async fn portal_probe(State(share): State<Share>) -> Redirect {
+    Redirect::temporary(&share.portal_url)
+}
+
+fn share_router(share: Share) -> Router {
+    let log = share.ui.clone();
+    Router::new()
+        .route("/", get(home))
+        .route("/image", get(image))
+        .route("/download", get(download))
+        .route("/generate_204", get(portal_probe))
+        .route("/gen_204", get(portal_probe))
+        .route("/connectivitycheck/generate_204", get(portal_probe))
+        .route("/hotspot-detect.html", get(portal_probe))
+        .route("/library/test/success.html", get(portal_probe))
+        .route("/connecttest.txt", get(portal_probe))
+        .route("/ncsi.txt", get(portal_probe))
+        .fallback(home)
+        .with_state(share)
+        .layer(middleware::from_fn_with_state(log, request_log))
 }
 
 async fn image(State(share): State<Share>) -> ([(header::HeaderName, &'static str); 1], Vec<u8>) {
@@ -52,6 +123,7 @@ async fn image(State(share): State<Share>) -> ([(header::HeaderName, &'static st
 async fn download(
     State(share): State<Share>,
 ) -> ([(header::HeaderName, &'static str); 2], Vec<u8>) {
+    share.ui.view.lock().unwrap().status = "Download requested. Stopping in 3 seconds…".into();
     let bytes = share.bytes.as_ref().clone();
     let stop = share.stop.clone();
     tokio::spawn(async move {
@@ -72,7 +144,26 @@ async fn download(
     )
 }
 
-fn start_hotspot() -> Result<(String, String), String> {
+struct Hotspot {
+    ssid: String,
+    password: String,
+    address: std::net::Ipv4Addr,
+    #[cfg(target_os = "windows")]
+    session: windows_hotspot::Session,
+}
+
+impl Drop for Hotspot {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.session.stop();
+        #[cfg(not(target_os = "windows"))]
+        stop_hotspot(&self.ssid);
+    }
+}
+
+fn start_hotspot(ui: &ui::Ui) -> Result<Hotspot, String> {
+    #[cfg(not(windows))]
+    let _ = ui;
     #[cfg(target_os = "linux")]
     {
         let listing = Command::new("nmcli")
@@ -146,13 +237,15 @@ fn start_hotspot() -> Result<(String, String), String> {
                 String::from_utf8_lossy(&up.stderr).trim()
             ));
         }
-        return Ok((ssid, password));
+        return Ok(Hotspot {
+            ssid,
+            password,
+            address: "10.42.0.1".parse().unwrap(),
+        });
     }
     #[cfg(target_os = "windows")]
     {
-        return Err(
-            "Windows hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into(),
-        );
+        return windows_hotspot::start(ui);
     }
     #[cfg(target_os = "macos")]
     {
@@ -164,6 +257,7 @@ fn start_hotspot() -> Result<(String, String), String> {
     Err("Unsupported platform".into())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn stop_hotspot(profile: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -178,45 +272,98 @@ fn stop_hotspot(profile: &str) {
     let _ = profile;
 }
 
+async fn shutdown_signal() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("Console shutdown handler unavailable: {error}");
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn serve(
     bytes: Vec<u8>,
     mime: &'static str,
-    ssid: String,
-    password: String,
+    hotspot: Hotspot,
     cancel_tx: oneshot::Sender<()>,
     cancel: oneshot::Receiver<()>,
+    ui: &ui::Ui,
 ) {
-    let code = wifi_payload(&ssid, &password);
-    if let Ok(qr) = QrCode::new(code.as_bytes()) {
-        println!(
-            "\nScan this Wi-Fi QR code:\n{}\nSSID: {}\nPassword: [REDACTED]\nPortal: http://10.42.0.1:8080/\nHotspot stops 3 seconds after download.\n",
-            qr.render::<unicode::Dense1x2>().quiet_zone(false).build(),
-            ssid
-        );
-    }
+    let code = wifi_payload(&hotspot.ssid, &hotspot.password);
     let stop = Arc::new(Mutex::new(Some(cancel_tx)));
-    let state = Share {
-        bytes: Arc::new(bytes),
-        mime,
-        stop: stop.clone(),
-    };
-    let app = Router::new()
-        .route("/", get(home))
-        .route("/image", get(image))
-        .route("/download", get(download))
-        .with_state(state);
-    let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+    let addr = SocketAddr::from((hotspot.address, 8080));
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(v) => v,
         Err(e) => {
+            ui.status(format!("Could not bind local server: {e}"), false);
             eprintln!("Could not bind local server: {e}");
-            stop_hotspot(&ssid);
             return;
         }
     };
-    tokio::select! { result=axum::serve(listener,app)=>{if let Err(e)=result{eprintln!("server error: {e}")}}, _=cancel=>{} }
-    stop_hotspot(&ssid);
-    println!("Sharing stopped; hotspot cancellation requested.");
+    let listener80 = match tokio::net::TcpListener::bind((hotspot.address, 80)).await {
+        Ok(listener) => {
+            ui.state.log("HTTP portal listener ready on port 80.");
+            Some(listener)
+        }
+        Err(error) => {
+            ui.state
+                .log(format!("Port 80 unavailable: {error}. Using port 8080."));
+            None
+        }
+    };
+    let portal_url = if listener80.is_some() {
+        format!("http://{}/", hotspot.address)
+    } else {
+        format!("http://{}:8080/", hotspot.address)
+    };
+    ui.state.log(format!("Image server ready at {portal_url}"));
+    ui.state.log("Internet sharing uses Windows ICS. Automatic captive pop-up requires the network to route the phone's discovery probes here.");
+    #[cfg(windows)]
+    let _firewall = windows_hotspot::FirewallRule::open(hotspot.address, ui.state.clone());
+    let app = share_router(Share {
+        bytes: Arc::new(bytes),
+        mime,
+        portal_url: portal_url.clone(),
+        stop: stop.clone(),
+        ui: ui.state.clone(),
+    });
+    let secondary_app = app.clone();
+    let secondary = async move {
+        match listener80 {
+            Some(listener) => axum::serve(listener, secondary_app).await,
+            None => std::future::pending::<std::io::Result<()>>().await,
+        }
+    };
+    let monitor = async {
+        #[cfg(windows)]
+        hotspot.session.monitor().await;
+        #[cfg(not(windows))]
+        std::future::pending::<()>().await;
+    };
+    match QrCode::new(code.as_bytes()) {
+        Ok(qr) => ui.ready(&hotspot.ssid, portal_url, qr),
+        Err(error) => {
+            ui.status(format!("Could not create Wi-Fi QR: {error}"), false);
+            return;
+        }
+    }
+    tokio::select! {
+        result = axum::serve(listener,app) => {
+            if let Err(error) = result {
+                ui.status(format!("Sharing failed: {error}"), false);
+                return;
+            }
+        },
+        result = secondary => {
+            if let Err(error) = result { ui.status(format!("Portal listener failed: {error}"), false); return; }
+        },
+        _ = monitor => {},
+        _ = cancel => {},
+        _ = shutdown_signal() => {},
+        _ = ui.cancelled() => {},
+    }
+    ui.status("Stopping sharing…", true);
+    drop(hotspot);
+    ui.status("Sharing stopped. Ready for another capture.", false);
+    println!("Sharing stopped.");
 }
 
 #[cfg(feature = "native-capture")]
@@ -267,6 +414,13 @@ fn hotkey_loop(tx: std::sync::mpsc::Sender<()>) {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(windows)]
+    unsafe {
+        // Keep command-line output when launched from an existing console.
+        let _ = windows::Win32::System::Console::AttachConsole(
+            windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
     let args: Vec<String> = std::env::args().collect();
     let input = args
         .windows(2)
@@ -274,63 +428,102 @@ async fn main() {
         .map(|w| PathBuf::from(&w[1]));
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Snip2Phone\nUsage: snip2phone [--image path]\nDefault hotkey: Ctrl+Shift+S. Captures the primary display.\nUse --image to test a saved PNG/JPEG on Linux with NetworkManager."
+            "Snip2Phone\nUsage: snip2phone [--image path]\nDefault hotkey: Ctrl+Shift+S. Captures the primary display.\nUse --image to share a saved PNG/JPEG."
         );
         return;
     }
     let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel();
+    let ui = ui::Ui::new(hotkey_tx.clone());
+    ui.state.log(
+        "Snip2Phone ready. Activity stays in memory; Wi-Fi passwords and QR payloads are excluded.",
+    );
+    run(input, hotkey_tx, hotkey_rx, &ui).await;
+    ui.wait();
+}
+
+async fn run(
+    input: Option<PathBuf>,
+    hotkey_tx: std::sync::mpsc::Sender<()>,
+    hotkey_rx: std::sync::mpsc::Receiver<()>,
+    ui: &ui::Ui,
+) {
     if input.is_none() {
         thread::spawn(move || hotkey_loop(hotkey_tx));
         println!("Snip2Phone hotkey listener started (Ctrl+Shift+S). Press Ctrl+C to exit.");
     }
     loop {
+        if ui.closed() {
+            return;
+        }
         let bytes = if let Some(path) = &input {
             match fs::read(path) {
                 Ok(b) => b,
                 Err(e) => {
+                    ui.status(format!("Could not read image: {e}"), false);
                     eprintln!("Could not read image: {e}");
                     return;
                 }
             }
         } else {
             match hotkey_rx.recv_timeout(Duration::from_millis(300)) {
-                Ok(()) => match capture_primary() {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        continue;
+                Ok(()) => {
+                    ui.reset_stop();
+                    ui.status("Capturing primary display…", true);
+                    match capture_primary() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            ui.status(e.clone(), false);
+                            eprintln!("{e}");
+                            continue;
+                        }
                     }
-                },
+                }
                 Err(_) => continue,
             }
         };
+        ui.state.log(format!(
+            "Image received ({} bytes). Encoding PNG…",
+            bytes.len()
+        ));
         let decoded = match image::load_from_memory(&bytes) {
             Ok(i) => i,
             Err(e) => {
+                ui.status(format!("Image file is invalid: {e}"), false);
                 eprintln!("Image file is invalid: {e}");
                 return;
             }
         };
         let mut png = Cursor::new(Vec::new());
         if decoded.write_to(&mut png, ImageFormat::Png).is_err() {
+            ui.status("Could not convert image to PNG", false);
             eprintln!("Could not convert image to PNG");
             return;
         }
-        let (ssid, password) = match start_hotspot() {
+        ui.status("Starting Wi-Fi hotspot…", true);
+        let hotspot = match start_hotspot(ui) {
             Ok(p) => p,
             Err(e) => {
+                ui.status(format!("Could not start Wi-Fi hotspot: {e}"), false);
                 eprintln!("Could not start Wi-Fi hotspot: {e}");
                 return;
             }
         };
+        if ui.closed() || ui.state.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(hotspot);
+            ui.status("Sharing cancelled.", false);
+            if input.is_some() {
+                return;
+            }
+            continue;
+        }
         let (cancel_tx, cancel_rx) = oneshot::channel();
         serve(
             png.into_inner(),
             "image/png",
-            ssid,
-            password,
+            hotspot,
             cancel_tx,
             cancel_rx,
+            ui,
         )
         .await;
         if input.is_some() {
@@ -358,11 +551,66 @@ mod tests {
     fn wifi_qr_fields_do_not_allow_delimiter_injection() {
         assert_eq!(
             wifi_payload("bad;S:evil", "p;T:nop"),
-            "WIFI:T:WPA;S:badSevil;P:pTnop;;"
+            r"WIFI:T:WPA;S:bad\;S\:evil;P:p\;T\:nop;;"
         );
     }
     #[test]
     fn generated_password_is_long_enough_for_wpa() {
         assert!(random_token(14).len() >= 8);
+    }
+    #[tokio::test]
+    async fn captive_probes_redirect_to_the_image_page_and_log_without_query_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ui = ui::State::new();
+        let (tx, _rx) = oneshot::channel();
+        let share = Share {
+            bytes: Arc::new(vec![1, 2, 3]),
+            mime: "image/png",
+            portal_url: "http://192.168.137.1/".into(),
+            ui: ui.clone(),
+            stop: Arc::new(Mutex::new(Some(tx))),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, share_router(share)).await.unwrap() });
+        for path in [
+            "/generate_204",
+            "/gen_204",
+            "/hotspot-detect.html",
+            "/library/test/success.html",
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("GET {path}?secret=excluded HTTP/1.1\r\nHost: captive.example\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 307"), "{response}");
+            assert!(
+                response
+                    .to_lowercase()
+                    .contains("location: http://192.168.137.1/")
+            );
+        }
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: portal.example\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).await.unwrap();
+        assert!(page.contains("Your clipped image") && page.contains("/download"));
+        let log = ui
+            .view
+            .lock()
+            .unwrap()
+            .logs
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(log.contains("Android captive-portal HTTP probe"));
+        assert!(log.contains("Apple captive-portal HTTP probe"));
+        assert!(!log.contains("secret") && !log.contains("excluded"));
+        server.abort();
     }
 }
