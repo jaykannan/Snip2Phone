@@ -15,7 +15,7 @@ A Rust prototype for capturing the primary display with `Ctrl+Shift+S`, creating
 
 ## Build / run (Linux prototype)
 
-Prerequisites: Rust stable, a logged-in graphical session, NetworkManager (`nmcli`), a Wi-Fi adapter that supports AP mode, and permissions required by your desktop/session for screenshot and global hotkey access. On Ubuntu/Debian, install native build dependencies with `sudo apt-get install build-essential pkg-config libpipewire-0.3-dev libxkbcommon-dev libxtst-dev`.
+Prerequisites: Rust stable, a logged-in graphical session, NetworkManager (`nmcli`), a Wi-Fi adapter that supports AP mode, and permissions required by your desktop/session for screenshot and global hotkey access. On Ubuntu/Debian, install native build dependencies with `sudo apt-get install build-essential pkg-config libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libxtst-dev`.
 
 ```sh
 cargo build --release
