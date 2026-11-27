@@ -2099,7 +2099,6 @@ dependencies = [
  "qrcode",
  "rand",
  "rdev",
- "tempfile",
  "tokio",
  "xcap",
 ]

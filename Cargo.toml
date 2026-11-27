@@ -17,6 +17,3 @@ rand = "0.9"
 rdev = "0.5"
 xcap = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["full"] }
-
-[dev-dependencies]
-tempfile = "3"
