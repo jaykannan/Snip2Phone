@@ -150,11 +150,15 @@ fn start_hotspot() -> Result<(String, String), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Err("Windows hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into())
+        return Err(
+            "Windows hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into(),
+        );
     }
     #[cfg(target_os = "macos")]
     {
-        Err("macOS hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into())
+        return Err(
+            "macOS hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into(),
+        );
     }
     #[allow(unreachable_code)]
     Err("Unsupported platform".into())
