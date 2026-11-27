@@ -13,7 +13,16 @@ native-capture = ["dep:xcap"]
 axum = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 qrcode = "0.14"
-rand = "0.9"
 rdev = "0.5"
 xcap = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+windows = { version = "0.62", features = ["Networking_Connectivity", "Networking_NetworkOperators", "Win32_System_Console"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rand = "0.9"
+
+[dev-dependencies]
+rand = "0.9"

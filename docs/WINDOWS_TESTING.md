@@ -1,10 +1,8 @@
 # Windows x64 build and test notes
 
-## Current status — read before testing
+## Current status
 
-Windows x64 is a **compile/test target only**, not a usable Wi-Fi sharing build yet. The app's Windows hotspot adapter intentionally returns “unsupported”; after a screenshot or `--image` input, the sharing flow stops at hotspot startup. Do not expect a hotspot, QR credentials, image page, phone download, or automatic captive-portal behavior on Windows. No Windows machine/device run has been verified by the maintainers.
-
-The purpose of the Windows steps below is to confirm that Rust dependencies, Windows screen capture/hotkey integration, and the command-line interface compile and run. Please send back the command output and Windows version. This feedback helps validate the Windows baseline; it does not test the missing hotspot feature.
+Windows uses the built-in Mobile Hotspot through the Windows tethering API. Configure the network name/password under Windows Settings > Network & internet > Mobile hotspot and keep an upstream internet connection available. The user reported a failed phone-sharing attempt. The failure stage remains unidentified. See the investigation checklist in [ROADMAP.md](ROADMAP.md).
 
 ## Build on Windows 10/11 x64 (recommended: MSVC)
 
@@ -34,39 +32,24 @@ The executable should be `target\release\snip2phone.exe`. To smoke-test argument
 .\target\release\snip2phone.exe --help
 ```
 
-Expected usage includes `snip2phone [--image path]`. `cargo test` currently exercises QR payload escaping and random-token generation; it does not require a Wi-Fi adapter or launch a desktop capture.
+Expected usage includes `snip2phone [--image path]`. `cargo test` exercises QR payload escaping, random-token generation, and HTTP probe redirects; it does not require a Wi-Fi adapter or launch a desktop capture.
 
-## Optional hotkey/capture probe
+## Sharing smoke test
 
-From a normal interactive desktop session (not an elevated shell), run:
+Run `target\release\snip2phone.exe --image C:\path\to\sample.png` with a non-sensitive image, or launch without arguments and press Ctrl+Shift+S. Confirm the GPUI window shows capture/startup progress, then join from a phone using its Wi-Fi QR and open the printed portal URL, then download the PNG. Allow local network access if Windows Firewall prompts.
 
-```powershell
-.\target\release\snip2phone.exe
-```
+Sharing ends three seconds after the download request. A hotspot started by the app should turn off. An already active hotspot should stay on. Also verify Ctrl+C during sharing and an occupied server port. Force termination may leave the hotspot enabled.
 
-If Windows prompts for firewall access, deny public-network access; do not expose this prototype to public networks. Try `Ctrl+Shift+S` once. The Windows hotkey/capture integration has not been validated, and the current implementation will then report that Windows hotspot creation is unsupported. That expected limitation ends the sharing flow. You may report whether the hotkey registered and whether screenshot capture appeared to succeed before the error, but do not troubleshoot or change Windows hotspot settings for this build.
+Report Windows version, Wi-Fi adapter/driver, phone OS, QR join, page load, PNG download, and teardown. Keep credentials, QR codes, and private screenshots out of reports.
 
-For a minimal invocation that skips taking a screenshot, supply a local image:
+Verify Stop sharing and closing the window both end sharing and stop an app-started hotspot. Startup and image errors should remain visible until the window is closed.
 
-```powershell
-.\target\release\snip2phone.exe --image C:\path\to\a-test-image.png
-```
+Captive portal interception and installer/signing remain pending.
 
-This is also expected to stop at the unsupported-hotspot message. Use a non-sensitive sample image; image bytes are private data even though this build should not start its web server.
+## Local Windows verification
 
-## What to report
+On 2026-11-27, the Windows x64 release passed four unit tests, formatting, and Clippy with warnings denied. A live test on the RZ616 Wi-Fi 6E adapter enabled Mobile Hotspot, discovered `192.168.137.1`, fetched the page and a generated sample PNG from the host, and confirmed automatic hotspot shutdown after download. This tests host-local HTTP delivery and hotspot lifecycle. Phone connection, firewall access from a phone, and physical hotkey capture remain unverified.
 
-Please send:
+The previous Win32 window was checked with sample Wi-Fi credentials and its Stop/close controls were exercised. After the GPUI migration, only the new idle layout has been visually checked. New QR rendering, tab switching, Stop/close behavior, and phone delivery remain to be validated. The release uses the Windows GUI subsystem and attaches to an existing parent console for command-line output.
 
-- Windows edition/version and whether it is x64.
-- `rustc --version` and `cargo --version`.
-- Whether `cargo test`, `cargo fmt --check`, and `cargo build --release` succeeded; include the first relevant error if any failed.
-- Whether `--help` ran.
-- For the optional probe: whether the hotkey registered, any capture result/error, and the exact unsupported-hotspot message. Do **not** send screenshots containing private content or any Wi-Fi credentials.
-
-## Not tested / not supported yet
-
-- Windows hotspot creation/teardown and associated QR credentials.
-- Phone connection, image HTTP page/download, and teardown after download on Windows.
-- Captive-portal interception or automatic portal pop-up on any platform.
-- Installer/signing/distribution packaging. Run the executable from the repository build directory only.
+The later activity-log build passed five tests and host-local Android/Apple HTTP redirect and sample PNG checks. Its firewall-rule setup failed without administrator rights. These checks do not demonstrate phone-side internet forwarding or automatic captive-portal pop-up discovery.

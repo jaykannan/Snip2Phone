@@ -3,8 +3,8 @@
 ## Current behavior
 
 - Screenshot image data is held in RAM while the share runs; this prototype does not persist or upload it.
-- Random Wi-Fi credentials are passed to NetworkManager and placed into the Wi-Fi QR data. Anyone who can scan/read that QR can join the temporary network.
-- The HTTP server currently binds all IPv4 interfaces on port 8080, rather than only the hotspot interface. The screenshot may therefore be reachable from the host's other networks/firewall scope while active.
+- Linux passes random Wi-Fi credentials to NetworkManager. Windows reuses the credentials already configured in Mobile Hotspot settings. Both put credentials into the Wi-Fi QR data. Anyone who can scan/read that QR can join the temporary network.
+- The HTTP server binds to the hotspot IPv4 address on port 8080. Windows discovers this address; Linux still assumes the NetworkManager default.
 - The share has no authentication token; local-network reachability is sufficient to fetch the image.
 - A download request (not verified successful save) schedules teardown after three seconds.
 

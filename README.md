@@ -2,15 +2,17 @@
 
 A Rust prototype for capturing the primary display with `Ctrl+Shift+S`, creating a short-lived Wi-Fi share, and letting a phone download the captured image from a local web page.
 
-> **Status: early MVP, Linux-first.** The repository builds against a portable capture and hotkey layer, but hotspot creation is currently implemented only for Linux + NetworkManager. Windows/macOS hotspot control, native QR presentation, automatic captive-portal interception, region selection, packaging, and end-to-end phone testing are not implemented. The [Windows x64](docs/WINDOWS_TESTING.md) and [macOS](docs/MACOS_TESTING.md) guides validate compilation and limited desktop behavior only; sharing stops because hotspot creation is unsupported. Do not treat this as a finished cross-platform app yet.
+> **Status: early MVP, Linux-first.** The repository builds against a portable capture and hotkey layer, but hotspot creation is implemented for Linux + NetworkManager and Windows Mobile Hotspot. macOS hotspot control, automatic captive-portal interception, region selection, packaging, and end-to-end phone testing are not implemented. The [Windows x64](docs/WINDOWS_TESTING.md) guide covers Mobile Hotspot sharing. The [macOS](docs/MACOS_TESTING.md) build still stops at hotspot startup. Windows phone sharing is unresolved following a failed user trial. See [the handoff and next steps](docs/ROADMAP.md). Do not treat this as a finished cross-platform app yet.
 
 ## What works in this prototype
 
+- GPU-rendered Windows interface built with GPUI shows progress/errors, Wi-Fi QR, network name, and sharing address, with Capture and Stop sharing controls. Closing it cancels sharing and cleans up an app-started hotspot.
 - Rust desktop process; `Ctrl+Shift+S` asks the OS to capture the primary monitor.
+- Windows Mobile Hotspot uses the existing Windows Settings SSID/password, starts automatically, and stops after sharing when started by this app. An already active hotspot stays on. The portal binds to the discovered hotspot IPv4 address.
 - Linux hotspot via `nmcli`, with a fresh SSID and random WPA passphrase per capture.
-- Wi-Fi QR rendered in the terminal; secrets are not written to disk or printed (the QR itself necessarily encodes the password).
-- Local Axum page shows the image and provides a PNG download.
-- After a successful download request, the local server stops and the NetworkManager hotspot profile named `Hotspot` is brought down.
+- Wi-Fi and image-page QRs displayed in the Windows window. QR payloads and Wi-Fi passwords stay out of activity logs.
+- Local Axum page shows the image and provides a PNG download. Windows has an in-memory activity log and Android/Apple HTTP probe handlers. Automatic captive-portal discovery remains pending.
+- A download request schedules shutdown after three seconds. Linux removes the unique session profile. Windows stops a hotspot started by the app.
 - `--image PATH` lets you try the sharing path with an existing image without taking a screenshot.
 
 ## Build / run (Linux prototype)
@@ -30,7 +32,7 @@ Test with an existing image:
 ./target/release/snip2phone --image ./sample.png
 ```
 
-`Ctrl+C` exits the process; during an active share, the hotspot cleanup is best-effort. Only use a trusted private network while testing. Port 8080 is bound on all host interfaces while sharing is active.
+`Ctrl+C` exits the process; during an active share, the hotspot cleanup is best-effort. Only use a trusted private network while testing. Port 8080 is bound to the hotspot IPv4 address while sharing is active.
 
 ## Important captive portal limitation
 
@@ -40,7 +42,7 @@ This prototype does **not** configure DNS hijacking, HTTP redirection, or the sp
 
 - Captured image bytes are held in process memory and served locally; there is no cloud upload or persistent image storage.
 - The generated Wi-Fi password is random and only supplied to NetworkManager and embedded in the QR payload. Avoid screenshots/photos of the QR after sharing.
-- The image server currently listens on `0.0.0.0:8080`; anyone able to reach the host on that port during the session may fetch the image. Use a firewall/trusted environment; a future version should bind only to the hotspot interface.
+- The image server listens on the hotspot IPv4 address on port 8080. Anyone able to reach that address during the session may fetch the image.
 - A download request triggers hotspot shutdown after a short delay; there is no acknowledgement that the phone completed saving the file.
 
 ## Development
