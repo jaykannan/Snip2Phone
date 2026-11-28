@@ -1,59 +1,65 @@
+<p align="center"><img src="assets/banner.svg" alt="Snip2Phone — Capture. Scan. Share." width="100%"></p>
+
 # Snip2Phone
 
-A Rust prototype for capturing the primary display with `Ctrl+Shift+S`, creating a short-lived Wi-Fi share, and letting a phone download the captured image from a local web page.
+Capture a screen, rectangle or window and scan a QR code to open the image on your phone. Windows uses a GPU-rendered Rust GPUI interface with progress, activity logs and configurable shortcuts.
 
-> **Status: early MVP, Linux-first.** The repository builds against a portable capture and hotkey layer, but hotspot creation is implemented for Linux + NetworkManager and Windows Mobile Hotspot. macOS hotspot control, automatic captive-portal interception, region selection, packaging, and end-to-end phone testing are not implemented. The [Windows x64](docs/WINDOWS_TESTING.md) guide covers Mobile Hotspot sharing. The [macOS](docs/MACOS_TESTING.md) build still stops at hotspot startup. Windows phone sharing is unresolved following a failed user trial. See [the handoff and next steps](docs/ROADMAP.md). Do not treat this as a finished cross-platform app yet.
+## Sharing
 
-## What works in this prototype
+1. Keep the computer and phone on the same local network. Internet access is optional.
+2. Choose Screen, Rectangle or Window and press Capture or **Ctrl+Alt+Print Screen**. The app minimizes before capture and restores afterward. Escape or right-click cancels a selection.
+3. Scan the QR. The friendly address uses `snip2phone.local:8080`, with name-conflict handling. Select **IP address** if your phone or router cannot resolve `.local` names.
+4. The app shows **Image opened on phone** after a remote browser loads the image in a visible tab. Touch and hold the image for browser save/share actions, or use Download image to save the PNG. Sharing stays available until Stop, Quit or the post-open timeout.
 
-- GPU-rendered Windows interface built with GPUI shows progress/errors, Wi-Fi QR, network name, and sharing address, with Capture and Stop sharing controls. Closing it cancels sharing and cleans up an app-started hotspot.
-- Rust desktop process; `Ctrl+Shift+S` asks the OS to capture the primary monitor.
-- Windows Mobile Hotspot uses the existing Windows Settings SSID/password, starts automatically, and stops after sharing when started by this app. An already active hotspot stays on. The portal binds to the discovered hotspot IPv4 address.
-- Linux hotspot via `nmcli`, with a fresh SSID and random WPA passphrase per capture.
-- Wi-Fi and image-page QRs displayed in the Windows window. QR payloads and Wi-Fi passwords stay out of activity logs.
-- Local Axum page shows the image and provides a PNG download. Windows has an in-memory activity log and Android/Apple HTTP probe handlers. Automatic captive-portal discovery remains pending.
-- A download request schedules shutdown after three seconds. Linux removes the unique session profile. Windows stops a hotspot started by the app.
-- `--image PATH` lets you try the sharing path with an existing image without taking a screenshot.
+Screen mode captures the monitor under the mouse when triggered. **All screens** combines the full monitor layout, including displays with negative coordinates. Rectangle selections can cross displays. **Change hotkey** accepts Ctrl, Alt, Shift and Windows/Super combinations and reports conflicts. Shortcuts are saved under `%LOCALAPPDATA%\Snip2Phone\hotkey.json`.
 
-## Build / run (Linux prototype)
+## Windows tray and startup
 
-Prerequisites: Rust stable, a logged-in graphical session, NetworkManager (`nmcli`), a Wi-Fi adapter that supports AP mode, and permissions required by your desktop/session for screenshot and global hotkey access. On Ubuntu/Debian, install native build dependencies with `sudo apt-get install build-essential pkg-config libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libgbm-dev libegl1-mesa-dev libxtst-dev`.
+Normal launches start in the Windows notification area (system tray). Click the Snip2Phone icon to open its window; right-click for Open, Capture screenshot, Stop sharing or Quit. Windows may place the icon in the hidden-icons overflow. The capture shortcut stays active in the background, and completing a capture opens the window to offer its QR.
+
+Close, minimize and Alt+F4 hide the window to the tray while sharing continues. **Quit Snip2Phone** in the tray menu or the app exits and runs cleanup. If the tray icon cannot be created, the window stays accessible through the taskbar.
+
+**Start with Windows** is unchecked by default. Checking it registers only this app under the current user's Windows sign-in startup entries; unchecking removes that entry. It uses the current EXE location, so keep the EXE in a stable folder. No administrator rights are needed. Windows or organization startup policy may still prevent launch. Launching again reopens an existing tray instance. Use `snip2phone.exe --show` to launch with the window open; `--background` explicitly starts hidden. `--image path` opens the sharing window unless `--background` is supplied.
+
+## Explicit cloud fallback
+
+Only select **I can’t reach this on LAN** below the QR when you want to switch to cloud sharing. A failed connection or elapsed waiting time never triggers a cloud copy automatically. Choosing a folder in settings alone does not copy an image.
+
+Choose a folder managed by your existing OneDrive, Google Drive or iCloud desktop sync client. That client handles account sign-in and uploads. Snip2Phone saves a uniquely named PNG copy there only after the fallback button is selected. Wait for sync to complete.
+
+Paste an actual provider sharing link using **Paste shared folder link** to reuse a shared folder, or **Show saved screenshot**, use your provider's Copy link action, and **Paste image link** for that image. The QR contains the supplied HTTPS link. A folder link opens the folder; an image link opens the image. Provider sharing permissions and sign-in still apply. A local path cannot be converted into a public link automatically. Native account sign-in and upload-completion tracking are not implemented.
+
+## Cleanup
+
+Both cleanup checkboxes are enabled by default for new settings; existing saved choices are respected. The activity log starts collapsed and can be expanded at any time.
+
+- **Delete opened copies when app quits** removes current-session app-created copies on a normal Quit, after opening has been confirmed.
+- **Delete screenshot after timeout** ends LAN sharing and deletes app-created cloud copies after 1, 5, 15 or 60 minutes. The timer starts after opening is confirmed and runs while the app is open. The default is 15 minutes. Changing the options also applies to copies from the current session.
+
+LAN confirmation uses a per-session browser callback after the image loads in a visible tab; host-local checks do not count as a phone. This confirms browser delivery, not a completed save. Cloud-provider pages cannot call back, so use **I’ve opened the image on my phone** after opening the cloud image. Until then, cloud copies are kept even on Quit.
+
+Original files passed with `--image` are always preserved. Deleting a synced copy can delete its cloud version through the sync client. Copies left after an unchecked Quit, crash or forced termination are not cleaned on a future launch. The provider controls recycle-bin retention, syncing and remote deletion.
+
+Settings, including a supplied shared folder link, are stored locally in `%LOCALAPPDATA%\Snip2Phone\sharing.json`. Activity logs start hidden, stay in memory and exclude image contents and provider links.
+
+## Build and run
+
+Install Rust stable and, on Windows, the MSVC C++ build tools and Windows SDK.
 
 ```sh
 cargo build --release
-./target/release/snip2phone
-```
-
-Press `Ctrl+Shift+S`. Scan the terminal's Wi-Fi QR with your phone. If the phone does not open the page automatically, visit `http://10.42.0.1:8080/` manually. Select **Download image**; the program waits three seconds, then attempts to stop the hotspot.
-
-Test with an existing image:
-
-```sh
-./target/release/snip2phone --image ./sample.png
-```
-
-`Ctrl+C` exits the process; during an active share, the hotspot cleanup is best-effort. Only use a trusted private network while testing. Port 8080 is bound to the hotspot IPv4 address while sharing is active.
-
-## Important captive portal limitation
-
-This prototype does **not** configure DNS hijacking, HTTP redirection, or the special Apple/Android captive-network detection endpoints. Those systems often use HTTPS and platform-specific probes; a Wi-Fi QR code cannot by itself force them to show this page. Open the printed local URL manually if the phone does not present it. A robust captive portal needs platform-specific network configuration and careful security review; it is not safe to claim full captive portal behavior here.
-
-## Safety and privacy
-
-- Captured image bytes are held in process memory and served locally; there is no cloud upload or persistent image storage.
-- The generated Wi-Fi password is random and only supplied to NetworkManager and embedded in the QR payload. Avoid screenshots/photos of the QR after sharing.
-- The image server listens on the hotspot IPv4 address on port 8080. Anyone able to reach that address during the session may fetch the image.
-- A download request triggers hotspot shutdown after a short delay; there is no acknowledgement that the phone completed saving the file.
-
-## Development
-
-```sh
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-See [architecture](docs/ARCHITECTURE.md), [platform support](docs/PLATFORM_SUPPORT.md), [security notes](docs/SECURITY.md), [test instructions](docs/TESTING.md), [Windows x64 test guide](docs/WINDOWS_TESTING.md), [macOS test guide](docs/MACOS_TESTING.md), [roadmap](docs/ROADMAP.md), and [contributing](CONTRIBUTING.md).
+Run `target/release/snip2phone.exe` on Windows, or use `--image path/to/sample.png` to share an existing PNG/JPEG. The usage is `snip2phone [--image path] [--show] [--background]`.
+
+Windows is the current interactive target. Linux and macOS retain capture/hotkey and LAN code but have no graphical sharing/fallback controls; see [platform support](docs/PLATFORM_SUPPORT.md). Linux native capture requires desktop build libraries listed in the CI workflow.
+
+The app does not change Wi-Fi settings or implement a captive portal. LAN HTTP is unauthenticated and available to devices able to reach the selected IPv4 interface on port 8080 during sharing. Use a trusted network. Windows attempts scoped temporary firewall rules for TCP 8080 and mDNS UDP 5353; Windows permissions can prevent adding them.
+
+See [Windows testing](docs/WINDOWS_TESTING.md), [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md) and [roadmap](docs/ROADMAP.md).
 
 ## License
 

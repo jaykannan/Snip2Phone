@@ -1,33 +1,32 @@
-use super::{State, View};
+use super::{CaptureMode, CaptureVisibility, State, View};
 use gpui::{
     App, Application, BorderStyle, Bounds, Context, Div, FontWeight, IntoElement, MouseButton,
-    Render, ScrollHandle, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, canvas,
-    div, fill, point, prelude::*, px, quad, rgb, size,
+    PathPromptOptions, Render, ScrollHandle, Stateful, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, canvas, div, fill, point, prelude::*, px, quad, rgb, size,
 };
 use std::{
     rc::Rc,
     sync::{Arc, atomic::Ordering, mpsc::Sender},
     time::Duration,
 };
-
 const BACKGROUND: u32 = 0x10151b;
 const PANEL: u32 = 0x191f27;
 const BORDER: u32 = 0x2b343e;
 const TEXT: u32 = 0xeef3f5;
 const MUTED: u32 = 0x93a1ad;
 const MINT: u32 = 0xa4efd1;
-
 struct ShareWindow {
     state: Arc<State>,
     capture: Sender<()>,
     activity: ScrollHandle,
     log_revision: u64,
     activity_open: bool,
+    brand_icon: Arc<gpui::Image>,
+    _tray: Option<crate::tray::Tray>,
 }
-
 fn button(
     id: &'static str,
-    label: impl Into<String>,
+    label: impl IntoElement,
     enabled: bool,
     primary: bool,
     activate: impl Fn(&mut Window, &mut App) + 'static,
@@ -67,9 +66,64 @@ fn button(
                 cx.stop_propagation();
             }
         })
-        .child(label.into())
+        .child(label)
 }
-
+fn capture_mode_icon(mode: CaptureMode, selected: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let color = rgb(if selected { BACKGROUND } else { TEXT });
+            let rect = |x, y, width, height| {
+                Bounds::new(
+                    bounds.origin + point(px(x), px(y)),
+                    size(px(width), px(height)),
+                )
+            };
+            match mode {
+                CaptureMode::Screen => {
+                    window.paint_quad(quad(
+                        rect(1., 1., 14., 10.),
+                        px(1.),
+                        gpui::transparent_black(),
+                        px(1.3),
+                        color,
+                        BorderStyle::Solid,
+                    ));
+                    window.paint_quad(fill(rect(7., 11., 2., 3.), color));
+                    window.paint_quad(fill(rect(4., 14., 8., 1.), color));
+                }
+                CaptureMode::Rectangle => {
+                    for (x, y, width, height) in [
+                        (1., 1., 5., 1.5),
+                        (1., 1., 1.5, 5.),
+                        (10., 1., 5., 1.5),
+                        (13.5, 1., 1.5, 5.),
+                        (1., 13.5, 5., 1.5),
+                        (1., 10., 1.5, 5.),
+                        (10., 13.5, 5., 1.5),
+                        (13.5, 10., 1.5, 5.),
+                    ] {
+                        window.paint_quad(fill(rect(x, y, width, height), color));
+                    }
+                }
+                CaptureMode::Window => {
+                    window.paint_quad(quad(
+                        rect(1., 1., 14., 14.),
+                        px(1.),
+                        gpui::transparent_black(),
+                        px(1.3),
+                        color,
+                        BorderStyle::Solid,
+                    ));
+                    window.paint_quad(fill(rect(1., 5., 14., 1.3), color));
+                    window.paint_quad(fill(rect(3., 2.5, 2., 1.2), color));
+                }
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
+}
 fn illustration() -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -117,8 +171,8 @@ fn illustration() -> impl IntoElement {
     .w(px(240.))
     .h(px(158.))
 }
-
 fn qr_card(qr: qrcode::QrCode) -> impl IntoElement {
+    let dimension = ((qr.width() + 8) * 4).clamp(204, 320) as f32;
     div()
         .p(px(16.))
         .rounded_xl()
@@ -150,19 +204,268 @@ fn qr_card(qr: qrcode::QrCode) -> impl IntoElement {
                     }
                 },
             )
-            .size(px(204.)),
+            .size(px(dimension)),
         )
 }
+fn native_handle(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(handle) => {
+            Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as _))
+        }
+        _ => None,
+    }
+}
 
+fn show_window(window: &Window) {
+    window.activate_window();
+    if let Some(handle) = native_handle(window) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let _ = ShowWindow(
+                handle,
+                if IsIconic(handle).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
+    }
+}
+
+fn hide_window(window: &Window, state: &State) {
+    {
+        let mut view = state.view.lock().unwrap();
+        if view.recording_hotkey {
+            view.recording_hotkey = false;
+            view.hotkey_candidate = None;
+            view.pending_hotkey = None;
+            view.hotkey_message = "Shortcut change cancelled.".into();
+        }
+    }
+    if state.tray_available.load(Ordering::Relaxed)
+        && let Some(handle) = native_handle(window)
+    {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                handle,
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    } else {
+        // Keep the taskbar button reachable if a notification-area icon cannot be created.
+        window.minimize_window();
+    }
+}
+
+fn choose_folder(state: Arc<State>, start_share: bool, cx: &mut App) {
+    let response = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose a folder managed by your cloud sync client".into()),
+    });
+    cx.spawn(async move |_| {
+        if let Ok(Ok(Some(paths))) = response.await
+            && let Some(path) = paths.into_iter().next()
+            && !state.closed.load(Ordering::Relaxed)
+        {
+            state.update_cloud_settings(|settings| {
+                if settings.folder.as_ref() != Some(&path) {
+                    settings.folder_link = None;
+                }
+                settings.folder = Some(path);
+            });
+            if start_share && state.view.lock().unwrap().can_use_cloud {
+                state.cloud_requested.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+    .detach();
+}
+fn checkbox(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    button(
+        id,
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if checked { MINT } else { MUTED }))
+                    .bg(rgb(if checked { MINT } else { BACKGROUND }))
+                    .text_color(rgb(BACKGROUND))
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(label),
+        true,
+        false,
+        activate,
+    )
+    .justify_start()
+    .h(px(30.))
+    .px_1()
+    .border_0()
+}
 impl ShareWindow {
+    fn cloud_settings(&self, view: &View) -> impl IntoElement {
+        let state = self.state.clone();
+        let mut panel = div().flex_none().flex().flex_col().gap_2().p_3()
+            .rounded_lg().bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Cloud fallback & cleanup"))
+            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                "Choose a OneDrive, Google Drive or iCloud sync folder. Used only when you select the button below the LAN QR.",
+            ))
+            .child(button("choose-cloud-folder", if view.cloud_settings.folder.is_some() { "Change sync folder" } else { "Choose sync folder" }, !view.cloud_active, false,
+                move |_, cx| choose_folder(state.clone(), false, cx)).h(px(32.)));
+        if let Some(folder) = &view.cloud_settings.folder {
+            let state = self.state.clone();
+            panel = panel
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(folder.display().to_string()),
+                )
+                .child(
+                    button(
+                        "paste-folder-link",
+                        if view.cloud_settings.folder_link.is_some() {
+                            "Replace shared folder link"
+                        } else {
+                            "Paste shared folder link"
+                        },
+                        true,
+                        false,
+                        move |_, cx| {
+                            let text = cx
+                                .read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .unwrap_or_default();
+                            match crate::cloud::validate_link(&text) {
+                                Ok(link) => {
+                                    state.update_cloud_settings(|settings| {
+                                        settings.folder_link = Some(link.clone())
+                                    });
+                                    state.set_cloud_link(link, true);
+                                }
+                                Err(error) => state.view.lock().unwrap().cloud_message = error,
+                            }
+                            cx.refresh_windows();
+                        },
+                    )
+                    .h(px(32.)),
+                );
+        }
+        if let Some(path) = &view.saved_path {
+            let path = path.clone();
+            let state = self.state.clone();
+            panel = panel
+                .child(
+                    button(
+                        "open-saved-copy",
+                        "Show saved screenshot",
+                        true,
+                        false,
+                        move |_, cx| cx.reveal_path(&path),
+                    )
+                    .h(px(32.)),
+                )
+                .child(
+                    button(
+                        "paste-image-link",
+                        "Paste image link",
+                        true,
+                        true,
+                        move |_, cx| {
+                            let text = cx
+                                .read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .unwrap_or_default();
+                            state.set_cloud_link(text, false);
+                            cx.refresh_windows();
+                        },
+                    )
+                    .h(px(32.)),
+                );
+        }
+        let state = self.state.clone();
+        panel = panel.child(checkbox(
+            "delete-on-close",
+            "Delete opened copies when app quits",
+            view.cloud_settings.delete_on_close,
+            move |_, cx| {
+                state.update_cloud_settings(|settings| {
+                    settings.delete_on_close = !settings.delete_on_close
+                });
+                cx.refresh_windows();
+            },
+        ));
+        let state = self.state.clone();
+        panel = panel.child(checkbox(
+            "delete-timeout",
+            "Delete screenshot after timeout",
+            view.cloud_settings.delete_after_timeout,
+            move |_, cx| {
+                state.update_cloud_settings(|settings| {
+                    settings.delete_after_timeout = !settings.delete_after_timeout
+                });
+                cx.refresh_windows();
+            },
+        ));
+        if view.cloud_settings.delete_after_timeout {
+            let mut durations = div().flex().gap_1();
+            for (id, label, minutes) in [
+                ("ttl-1", "1 min", 1),
+                ("ttl-5", "5 min", 5),
+                ("ttl-15", "15 min", 15),
+                ("ttl-60", "1 hour", 60),
+            ] {
+                let state = self.state.clone();
+                durations = durations.child(
+                    button(
+                        id,
+                        label,
+                        true,
+                        view.cloud_settings.timeout_minutes == minutes,
+                        move |_, cx| {
+                            state.update_cloud_settings(|settings| {
+                                settings.timeout_minutes = minutes
+                            });
+                            cx.refresh_windows();
+                        },
+                    )
+                    .h(px(28.))
+                    .px_2()
+                    .flex_1(),
+                );
+            }
+            panel = panel.child(durations);
+        }
+        panel.child(div().text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child(
+            "Cleanup waits until the image is opened. Timeout starts then and runs while this app is open. Unopened copies are kept on quit. Originals are preserved; synced deletion follows your cloud client.",
+        )).when(!view.cloud_message.is_empty(), |panel| panel.child(div().text_size(px(11.)).text_color(rgb(MINT)).child(view.cloud_message.clone())))
+    }
     fn tabs(&self, view: &View) -> impl IntoElement {
         let mut tabs = div().flex().gap_1().p_1().rounded_lg().bg(rgb(0x0e1318));
-        for (id, label, page_mode) in [
-            ("wifi-qr", "Join Wi-Fi", false),
-            ("page-qr", "Open image", true),
+        for (id, label, use_ip_address) in [
+            ("hostname-qr", "Friendly name", false),
+            ("ip-qr", "IP address", true),
         ] {
             let state = self.state.clone();
-            let selected = view.page_mode == page_mode;
+            let selected = view.use_ip_address == use_ip_address;
             tabs = tabs.child(
                 div()
                     .id(id)
@@ -177,7 +480,7 @@ impl ShareWindow {
                     .cursor_pointer()
                     .hover(|element| element.text_color(rgb(TEXT)))
                     .on_click(move |_, _, cx| {
-                        state.view.lock().unwrap().page_mode = page_mode;
+                        state.view.lock().unwrap().use_ip_address = use_ip_address;
                         cx.refresh_windows();
                     })
                     .child(label),
@@ -186,7 +489,6 @@ impl ShareWindow {
         tabs
     }
 }
-
 impl Render for ShareWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.state.view.lock().unwrap();
@@ -195,8 +497,14 @@ impl Render for ShareWindow {
             self.log_revision = view.log_revision;
         }
         let active = view.qr.is_some();
-        let can_capture = !view.busy && !view.finished;
-        let phase = if active {
+        let can_capture = !view.busy && !view.finished && !view.recording_hotkey;
+        let phase = if view.recording_hotkey {
+            "Recording"
+        } else if view.image_opened_at.is_some() {
+            "Opened"
+        } else if view.client_connected {
+            "Connected"
+        } else if active {
             "Sharing"
         } else if view.busy {
             "Working"
@@ -221,31 +529,31 @@ impl Render for ShareWindow {
                 .flex_1(),
             );
         } else {
-            controls = controls
-                .child(
-                    button(
-                        "capture",
-                        "Capture screen",
-                        can_capture,
-                        true,
-                        move |_, _| {
-                            let _ = capture.send(());
-                        },
-                    )
-                    .flex_1(),
+            controls = controls.child(
+                button(
+                    "capture",
+                    match view.capture_mode {
+                        CaptureMode::Screen => {
+                            if view.all_screens {
+                                "Capture all screens"
+                            } else {
+                                "Capture screen"
+                            }
+                        }
+                        CaptureMode::Rectangle => "Capture rectangle",
+                        CaptureMode::Window => "Capture window",
+                    },
+                    can_capture,
+                    true,
+                    move |_, _| {
+                        state.request_capture(&capture, crate::screen_capture::cursor_position());
+                    },
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .px_3()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child("Ctrl + Shift + S"),
-                );
+                .flex_1(),
+            );
         }
-        let displayed = if view.page_mode {
-            &view.page_qr
+        let displayed = if view.use_ip_address {
+            &view.ip_qr
         } else {
             &view.qr
         };
@@ -269,7 +577,9 @@ impl Render for ShareWindow {
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(MUTED))
-                    .child(if view.busy {
+                    .child(if view.cloud_active {
+                        "Paste a provider sharing link below"
+                    } else if view.busy {
                         "Setting up your local connection"
                     } else {
                         "Capture your screen to begin"
@@ -306,9 +616,112 @@ impl Render for ShareWindow {
                             .child(view.status.clone()),
                     ),
             )
-            .child(share_card);
+            .child({
+                let mut modes = div().flex().gap_1().p_1().rounded_lg().bg(rgb(0x0e1318));
+                for (id, label, mode) in [
+                    ("capture-screen", "Screen", CaptureMode::Screen),
+                    ("capture-rectangle", "Rectangle", CaptureMode::Rectangle),
+                    ("capture-window", "Window", CaptureMode::Window),
+                ] {
+                    let selected = view.capture_mode == mode;
+                    let state = self.state.clone();
+                    modes = modes.child(
+                        button(
+                            id,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(capture_mode_icon(mode, selected))
+                                .child(label),
+                            can_capture,
+                            selected,
+                            move |_, cx| {
+                                state.view.lock().unwrap().capture_mode = mode;
+                                cx.refresh_windows();
+                            },
+                        )
+                        .flex_1()
+                        .h(px(32.)),
+                    );
+                }
+                modes
+            });
+        if view.capture_mode == CaptureMode::Screen {
+            let state = self.state.clone();
+            let checked = view.all_screens;
+            let label = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .size(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if checked { MINT } else { MUTED }))
+                        .bg(rgb(if checked { MINT } else { BACKGROUND }))
+                        .text_color(rgb(BACKGROUND))
+                        .text_size(px(12.))
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child("All screens");
+            content = content.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        button("all-screens", label, can_capture, false, move |_, cx| {
+                            let mut view = state.view.lock().unwrap();
+                            view.all_screens = !view.all_screens;
+                            drop(view);
+                            cx.refresh_windows();
+                        })
+                        .h(px(30.))
+                        .px_1()
+                        .border_0()
+                        .bg(rgb(BACKGROUND))
+                        .justify_start(),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(if checked {
+                                "All monitors in one image"
+                            } else {
+                                "Captures the monitor under your mouse"
+                            }),
+                    ),
+            );
+        }
+        content = content.child(share_card);
+        if view.can_use_cloud {
+            let state = self.state.clone();
+            content = content.child(button(
+                "cloud-fallback",
+                "I can’t reach this on LAN",
+                true,
+                false,
+                move |_, cx| {
+                    if state.view.lock().unwrap().cloud_settings.folder.is_some() {
+                        state.cloud_requested.store(true, Ordering::Relaxed);
+                    } else {
+                        choose_folder(state.clone(), true, cx);
+                    }
+                },
+            ));
+        }
         if active {
-            content = content.child(self.tabs(&view)).child(
+            if !view.cloud_active && view.url != view.ip_url {
+                content = content.child(self.tabs(&view));
+            }
+            content = content.child(
                 div()
                     .flex()
                     .flex_col()
@@ -325,11 +738,113 @@ impl Render for ShareWindow {
                             .text_size(px(12.))
                             .font_family("Consolas")
                             .text_color(rgb(MINT))
-                            .child(view.url.clone()),
+                            .child(if view.use_ip_address {
+                                view.ip_url.clone()
+                            } else {
+                                view.url.clone()
+                            }),
                     ),
             );
         }
+        if view.cloud_active && view.saved_path.is_some() && view.image_opened_at.is_none() {
+            let state = self.state.clone();
+            content = content.child(div().flex_none().flex().flex_col().gap_2()
+                .child(button("confirm-cloud-opened", "I’ve opened the image on my phone", true, true, move |_, cx| {
+                    state.mark_image_opened(true);
+                    cx.refresh_windows();
+                }))
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED))
+                    .child("Cloud pages can’t report back here. Confirm after opening the image to enable cleanup.")));
+        }
         content = content.child(controls);
+        let hotkey_state = self.state.clone();
+        let recording = view.recording_hotkey;
+        let hotkey_settings = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child("Capture shortcut"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MINT))
+                                    .child(view.hotkey.label()),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "change-hotkey",
+                            if recording { "Cancel" } else { "Change hotkey" },
+                            !view.busy && !view.finished,
+                            false,
+                            move |_, cx| {
+                                let mut view = hotkey_state.view.lock().unwrap();
+                                view.recording_hotkey = !view.recording_hotkey;
+                                view.hotkey_candidate = None;
+                                view.pending_hotkey = None;
+                                view.hotkey_message = if view.recording_hotkey {
+                                    "Preparing shortcut recorder…"
+                                } else {
+                                    "Shortcut change cancelled."
+                                }
+                                .into();
+                                drop(view);
+                                cx.refresh_windows();
+                            },
+                        )
+                        .h(px(30.))
+                        .text_size(px(11.)),
+                    ),
+            );
+        content = content.child(
+            hotkey_settings.when(!view.hotkey_message.is_empty(), |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(MUTED))
+                        .child(view.hotkey_message.clone()),
+                )
+            }),
+        );
+        content = content.child(self.cloud_settings(&view));
+        let startup_state = self.state.clone();
+        let quit_state = self.state.clone();
+        content = content.child(div().flex_none().flex().flex_col().gap_2().p_3().rounded_lg()
+            .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Background & startup"))
+            .child(checkbox("start-with-windows", "Start with Windows", view.start_with_windows, move |_, cx| {
+                let enabled = !startup_state.view.lock().unwrap().start_with_windows;
+                startup_state.set_start_with_windows(enabled);
+                cx.refresh_windows();
+            }))
+            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Starts in the notification area. Close or minimize hides this window; click the tray icon to reopen it. Quit exits and runs cleanup."))
+            .when(!view.startup_message.is_empty(), |element| element.child(div().text_size(px(11.)).text_color(rgb(MINT)).child(view.startup_message.clone())))
+            .child(button("quit-app", "Quit Snip2Phone", true, false, move |_, _| { quit_state.closed.store(true, Ordering::Relaxed); }).h(px(32.))));
         let logs_open = self.activity_open;
         let activity_header = div()
             .id("activity-toggle")
@@ -413,7 +928,7 @@ impl Render for ShareWindow {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().size(px(9.)).rounded_sm().bg(rgb(MINT)))
+                            .child(gpui::img(self.brand_icon.clone()).size(px(28.)))
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -443,8 +958,9 @@ impl Render for ShareWindow {
                                     .child(phase),
                             )
                             .child(
-                                button("minimize", "−", true, false, |window, _| {
-                                    window.minimize_window()
+                                button("minimize", "−", true, false, {
+                                    let state = self.state.clone();
+                                    move |window, _| hide_window(window, &state)
                                 })
                                 .h(px(26.))
                                 .px_2()
@@ -452,8 +968,9 @@ impl Render for ShareWindow {
                                 .bg(rgb(BACKGROUND)),
                             )
                             .child(
-                                button("close", "×", true, false, |window, _| {
-                                    window.remove_window()
+                                button("close", "×", true, false, {
+                                    let state = self.state.clone();
+                                    move |window, _| hide_window(window, &state)
                                 })
                                 .h(px(26.))
                                 .px_2()
@@ -465,8 +982,11 @@ impl Render for ShareWindow {
             .child(content)
     }
 }
-
-pub(super) fn run(state: Arc<State>, capture: Sender<()>) -> windows::core::Result<()> {
+pub(super) fn run(
+    state: Arc<State>,
+    capture: Sender<()>,
+    start_hidden: bool,
+) -> windows::core::Result<()> {
     let close_state = state.clone();
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(move |cx| {
@@ -477,6 +997,8 @@ pub(super) fn run(state: Arc<State>, capture: Sender<()>) -> windows::core::Resu
         let bounds = Bounds::centered(None, size(px(440.), px(730.)), cx);
         let result = cx.open_window(
             WindowOptions {
+                show: false,
+                focus: false,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Snip2Phone".into()),
@@ -487,13 +1009,48 @@ pub(super) fn run(state: Arc<State>, capture: Sender<()>) -> windows::core::Resu
                 ..Default::default()
             },
             |window, cx| {
+                let tray = match crate::tray::Tray::new(state.clone(), capture.clone()) {
+                    Ok(tray) => { state.log("Snip2Phone is running in the notification area. Click its icon to open; right-click for Capture, Stop or Quit."); Some(tray) },
+                    Err(error) => { state.log(format!("Could not create tray icon: {error}. Keeping the window accessible.")); None },
+                };
+                if !start_hidden || tray.is_none() { show_window(window); }
+                let close_state = state.clone();
+                window.on_window_should_close(cx, move |window, _| {
+                    if close_state.closed.load(Ordering::Relaxed) { true }
+                    else { hide_window(window, &close_state); false }
+                });
+                let capture_state = state.clone();
                 window
                     .spawn(cx, async move |cx| {
                         loop {
                             cx.background_executor()
                                 .timer(Duration::from_millis(150))
                                 .await;
-                            if cx.update(|window, _| window.refresh()).is_err() {
+                            if cx
+                                .update(|window, _| {
+                                    if capture_state.closed.load(Ordering::Relaxed) {
+                                        window.remove_window();
+                                        return;
+                                    }
+                                    if capture_state.show_window.swap(false, Ordering::Relaxed) { show_window(window); }
+                                    let visibility = capture_state.view.lock().unwrap().capture_visibility;
+                                    match visibility {
+                                        CaptureVisibility::MinimizeRequested => {
+                                            if let Some(handle) = native_handle(window) {
+                                                unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(handle, windows::Win32::UI::WindowsAndMessaging::SW_HIDE); }
+                                            } else { window.minimize_window(); }
+                                            capture_state.view.lock().unwrap().capture_visibility = CaptureVisibility::Minimized;
+                                        }
+                                        CaptureVisibility::RestoreRequested => {
+                                            show_window(window);
+                                            capture_state.view.lock().unwrap().capture_visibility = CaptureVisibility::Visible;
+                                        }
+                                        _ => {}
+                                    }
+                                    window.refresh();
+                                })
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -504,7 +1061,12 @@ pub(super) fn run(state: Arc<State>, capture: Sender<()>) -> windows::core::Resu
                     capture,
                     activity: ScrollHandle::new(),
                     log_revision: u64::MAX,
-                    activity_open: true,
+                    activity_open: false,
+                    _tray: tray,
+                    brand_icon: Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Png,
+                        include_bytes!("../../assets/snip2phone.png").to_vec(),
+                    )),
                 })
             },
         );
@@ -513,7 +1075,7 @@ pub(super) fn run(state: Arc<State>, capture: Sender<()>) -> windows::core::Resu
             state.closed.store(true, Ordering::Relaxed);
             cx.quit();
         }
-        cx.activate(true);
+
     });
     Ok(())
 }

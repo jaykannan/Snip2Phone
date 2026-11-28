@@ -1,19 +1,17 @@
-# Security and privacy notes
+<p><a href="../README.md"><img src="../assets/snip2phone.svg" width="48" height="48" alt="Snip2Phone"></a></p>
 
-## Current behavior
+# Security and privacy
 
-- Screenshot image data is held in RAM while the share runs; this prototype does not persist or upload it.
-- Linux passes random Wi-Fi credentials to NetworkManager. Windows reuses the credentials already configured in Mobile Hotspot settings. Both put credentials into the Wi-Fi QR data. Anyone who can scan/read that QR can join the temporary network.
-- The HTTP server binds to the hotspot IPv4 address on port 8080. Windows discovers this address; Linux still assumes the NetworkManager default.
-- The share has no authentication token; local-network reachability is sufficient to fetch the image.
-- A download request (not verified successful save) schedules teardown after three seconds.
+LAN captures are held in RAM and served as unauthenticated HTTP on the selected IPv4 interface, TCP 8080. Anyone who can reach the server while sharing can request the image. Use a trusted network. mDNS advertises the hostname and HTTP service on that LAN. A future per-session access token remains desirable.
 
-## Before production
+Cloud sharing requires an explicit click below the LAN QR. Configuring a synced folder, failing discovery or waiting for a phone never starts an upload. Only that action writes a PNG copy into the chosen directory. The installed cloud client controls account access, syncing, provider retention and sharing permissions.
 
-- Bind only to the hotspot interface and discover its address instead of assuming `10.42.0.1`.
-- Use an unguessable session URL/token and appropriate firewall rules; consider client isolation and prevent unintended internet forwarding.
-- Ensure credentials and images never appear in logs, crash reports, telemetry, or persistent temporary files.
-- Ensure all failure paths and SIGINT/SIGTERM shut down the server and hotspot; restore the user's original Wi-Fi state.
-- Validate the download response/acknowledgement model and teardown timing against iOS and Android.
-- Do not implement blanket DNS/TLS interception. Captive network assistants use platform-specific behavior and HTTPS; design an explicit, consentful local landing flow.
-- Audit dependency updates, release artifacts, Windows/macOS permissions, and threat model before distribution.
+Provider HTTPS links are user supplied and may grant access to an image or shared folder. They are displayed and encoded into the QR; a saved folder link is stored in plaintext in the per-user settings JSON. Do not expose that settings file or QR. Links and image contents are excluded from the in-memory activity log.
+
+Both cleanup options default on for new settings. Cleanup waits for image-open confirmation. LAN confirmation requires a remote browser callback bound to the current session; a local request does not count. This is a browser report, not proof of phone identity or successful saving. Cloud confirmation is manual because provider pages cannot report back. Unopened cloud copies survive quitting. Selected exit cleanup deletes only exact opened app-created copies tracked during the running session. Selected timeout cleanup runs while open, stops LAN sharing, and deletes tracked copies after their deadline, measured from the first confirmed opening. Source files are preserved. Normal deletion is not secure erasure and can propagate through a sync provider. The app cannot guarantee remote deletion, recycle-bin removal, or cleanup after a crash/forced termination.
+
+Windows attempts temporary inbound rules scoped to the app, local subnet, selected address and required ports. Rules are removed through RAII; denied permissions are logged. Test phone access with the actual firewall configuration. No broad firewall disable, Wi-Fi configuration change or network interception is performed.
+
+Before distribution: add per-session access tokens, validate phone download completion, audit dependencies and packaging, test mixed-DPI capture, and review accessibility and provider link handling.
+
+Windows startup is opt-in and per user. The application writes only its named Run entry when the checkbox changes. Normal startup and checking status do not create an entry. Close hides to tray; sharing and cleanup timers continue until Quit.
