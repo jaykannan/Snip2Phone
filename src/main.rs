@@ -1,137 +1,175 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
-mod ui;
-#[cfg(target_os = "linux")]
-use std::process::Command;
+#[cfg(all(windows, feature = "native-capture"))]
+mod capture_selection;
+mod cloud;
+mod discovery;
 #[cfg(target_os = "windows")]
-mod windows_hotspot;
-
+mod firewall;
+#[cfg(windows)]
+mod hotkey;
+mod local_network;
+mod screen_capture;
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
+mod tray;
+mod ui;
 use axum::{
     Router,
-    extract::{Request, State},
-    http::header,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, Redirect},
-    routing::get,
+    response::Html,
+    routing::{get, post},
 };
 use image::ImageFormat;
-use qrcode::QrCode;
-#[cfg(any(target_os = "linux", test))]
-use rand::{Rng, distr::Alphanumeric};
+#[cfg(not(windows))]
 use rdev::{Event, EventType, Key, listen};
 use std::{
     fs,
     io::Cursor,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::Duration,
 };
-use tokio::sync::oneshot;
-
 #[derive(Clone)]
 struct Share {
     bytes: Arc<Vec<u8>>,
     mime: &'static str,
-    portal_url: String,
+    confirmation: Arc<str>,
+    network: local_network::LocalNetwork,
     ui: Arc<ui::State>,
-    stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
-
-fn wifi_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-        .replace(':', "\\:")
-        .replace('"', "\\\"")
-}
-
-fn wifi_payload(ssid: &str, password: &str) -> String {
+fn confirmation_id() -> Arc<str> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
-        "WIFI:T:WPA;S:{};P:{};;",
-        wifi_escape(ssid),
-        wifi_escape(password)
+        "{:x}-{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+    .into()
+}
+
+impl Share {
+    fn observe_peer(&self, peer: SocketAddr) {
+        let address = peer.ip().to_canonical();
+        if address.is_loopback() || address == IpAddr::V4(self.network.address) {
+            return;
+        }
+        let mut view = self.ui.view.lock().unwrap();
+        if view.client_connected {
+            return;
+        }
+        view.client_connected = true;
+        view.status = "Device connected. Open the image and download it on your phone.".into();
+        drop(view);
+        let relation = match self.network.contains(address) {
+            Some(true) => "on the same IPv4 subnet",
+            Some(false) => "through a routed network",
+            None => "with a reachable connection",
+        };
+        self.ui.log(format!(
+            "Device {address} reached the image server {relation}."
+        ));
+    }
+}
+async fn home(State(share): State<Share>) -> Html<String> {
+    let dimensions =
+        image::ImageReader::with_format(Cursor::new(share.bytes.as_slice()), ImageFormat::Png)
+            .into_dimensions()
+            .ok();
+    let details = match dimensions {
+        Some((width, height)) => format!(
+            "{width} × {height} px · {:.0} KB",
+            share.bytes.len() as f64 / 1024.
+        ),
+        None => format!("{:.0} KB", share.bytes.len() as f64 / 1024.),
+    };
+    let settings = share.ui.view.lock().unwrap().cloud_settings.clone();
+    let cleanup = if settings.delete_after_timeout {
+        format!(
+            "Automatic cleanup waits until the image is opened, then starts the {}-minute timer set on your computer. Save or share the image before that timer ends.",
+            settings.timeout_minutes
+        )
+    } else {
+        "Automatic timeout is off. The link remains available until sharing is stopped or the computer’s app closes.".into()
+    };
+    Html(
+        include_str!("web/share.html")
+            .replace("{{icon}}", include_str!("../assets/snip2phone.svg"))
+            .replace("{{details}}", &details)
+            .replace("{{cleanup}}", &cleanup)
+            .replace("{{confirmation}}", &share.confirmation),
     )
 }
-
-#[cfg(any(target_os = "linux", test))]
-fn random_token(len: usize) -> String {
-    rand::rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
+async fn opened(
+    State(share): State<Share>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if headers
+        .get("x-snip2phone-image")
+        .and_then(|value| value.to_str().ok())
+        != Some(share.confirmation.as_ref())
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    let address = peer.ip().to_canonical();
+    if !address.is_loopback() && address != IpAddr::V4(share.network.address) {
+        share.ui.mark_image_opened(false);
+    }
+    StatusCode::NO_CONTENT
 }
-
-async fn home(State(_share): State<Share>) -> Html<String> {
-    Html("<!doctype html><html><head><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta charset=utf-8><title>Snip2Phone</title><style>body{font:17px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;background:#10151d;color:#f5f7fa}img{max-width:100%;height:auto;border-radius:12px}a{display:inline-block;padding:14px 22px;background:#29b6a6;color:#001d19;border-radius:10px;text-decoration:none;font-weight:700;margin:1rem 0}</style></head><body><h1>Your clipped image</h1><img src=\"/image\" alt=\"Captured screenshot\"><br><a href=\"/download\" download=\"snip2phone.png\">Download image</a><p>Sharing ends automatically after downloading.</p></body></html>".to_string())
-}
-
 async fn request_log(
-    State(ui): State<Arc<ui::State>>,
+    State(share): State<Share>,
     request: Request,
     next: Next,
 ) -> axum::response::Response {
+    if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
+        share.observe_peer(*peer);
+    }
     let event = match request.uri().path() {
         "/image" => "Image preview requested",
         "/download" => "PNG download requested",
-        "/generate_204" | "/gen_204" | "/connectivitycheck/generate_204" => {
-            "Android captive-portal HTTP probe received"
-        }
-        "/hotspot-detect.html" | "/library/test/success.html" => {
-            "Apple captive-portal HTTP probe received"
-        }
-        "/connecttest.txt" | "/ncsi.txt" => "Windows connectivity HTTP probe received",
+        "/opened" => "Image-open confirmation received",
         _ => "Image landing page requested",
     };
-    let response = next.run(request).await;
-    ui.log(format!("{event} — HTTP {}", response.status().as_u16()));
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    share
+        .ui
+        .log(format!("{event} — HTTP {}", response.status().as_u16()));
     response
 }
-
-async fn portal_probe(State(share): State<Share>) -> Redirect {
-    Redirect::temporary(&share.portal_url)
-}
-
 fn share_router(share: Share) -> Router {
-    let log = share.ui.clone();
+    let log = share.clone();
     Router::new()
         .route("/", get(home))
         .route("/image", get(image))
         .route("/download", get(download))
-        .route("/generate_204", get(portal_probe))
-        .route("/gen_204", get(portal_probe))
-        .route("/connectivitycheck/generate_204", get(portal_probe))
-        .route("/hotspot-detect.html", get(portal_probe))
-        .route("/library/test/success.html", get(portal_probe))
-        .route("/connecttest.txt", get(portal_probe))
-        .route("/ncsi.txt", get(portal_probe))
-        .fallback(home)
+        .route("/opened", post(opened))
         .with_state(share)
         .layer(middleware::from_fn_with_state(log, request_log))
 }
-
 async fn image(State(share): State<Share>) -> ([(header::HeaderName, &'static str); 1], Vec<u8>) {
     (
         [(header::CONTENT_TYPE, share.mime)],
         share.bytes.as_ref().clone(),
     )
 }
-
 async fn download(
     State(share): State<Share>,
 ) -> ([(header::HeaderName, &'static str); 2], Vec<u8>) {
-    share.ui.view.lock().unwrap().status = "Download requested. Stopping in 3 seconds…".into();
+    share.ui.log("Download requested. Sharing remains available for save/share actions until stopped or the post-open timeout expires.");
     let bytes = share.bytes.as_ref().clone();
-    let stop = share.stop.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        if let Some(tx) = stop.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    });
     (
         [
             (header::CONTENT_TYPE, share.mime),
@@ -143,275 +181,258 @@ async fn download(
         bytes,
     )
 }
-
-struct Hotspot {
-    ssid: String,
-    password: String,
-    address: std::net::Ipv4Addr,
-    #[cfg(target_os = "windows")]
-    session: windows_hotspot::Session,
-}
-
-impl Drop for Hotspot {
-    fn drop(&mut self) {
-        #[cfg(target_os = "windows")]
-        self.session.stop();
-        #[cfg(not(target_os = "windows"))]
-        stop_hotspot(&self.ssid);
-    }
-}
-
-fn start_hotspot(ui: &ui::Ui) -> Result<Hotspot, String> {
-    #[cfg(not(windows))]
-    let _ = ui;
-    #[cfg(target_os = "linux")]
-    {
-        let listing = Command::new("nmcli")
-            .args(["-t", "-f", "DEVICE,TYPE,STATE", "device"])
-            .output()
-            .map_err(|e| format!("NetworkManager/nmcli is required: {e}"))?;
-        let text = String::from_utf8_lossy(&listing.stdout);
-        let iface = text
-            .lines()
-            .find_map(|line| {
-                let mut p = line.split(':');
-                let d = p.next()?;
-                let ty = p.next()?;
-                let st = p.next()?;
-                (ty == "wifi" && st == "connected").then(|| d.to_owned())
-            })
-            .or_else(|| {
-                text.lines().find_map(|line| {
-                    let mut p = line.split(':');
-                    let d = p.next()?;
-                    let ty = p.next()?;
-                    (ty == "wifi").then(|| d.to_owned())
-                })
-            })
-            .ok_or("No Wi-Fi adapter found")?;
-        let ssid = format!("Snip2Phone-{}", random_token(4));
-        let password = random_token(14);
-        let add = Command::new("nmcli")
-            .args([
-                "connection",
-                "add",
-                "type",
-                "wifi",
-                "ifname",
-                &iface,
-                "con-name",
-                &ssid,
-                "autoconnect",
-                "no",
-                "ssid",
-                &ssid,
-                "wifi.mode",
-                "ap",
-                "wifi-sec.key-mgmt",
-                "wpa-psk",
-                "wifi-sec.psk",
-                &password,
-                "ipv4.method",
-                "shared",
-                "ipv6.method",
-                "ignore",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !add.status.success() {
-            return Err(format!(
-                "Could not create unique hotspot profile: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        let up = Command::new("nmcli")
-            .args(["connection", "up", "id", &ssid])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !up.status.success() {
-            let _ = Command::new("nmcli")
-                .args(["connection", "delete", "id", &ssid])
-                .output();
-            return Err(format!(
-                "Could not activate hotspot: {}",
-                String::from_utf8_lossy(&up.stderr).trim()
-            ));
-        }
-        return Ok(Hotspot {
-            ssid,
-            password,
-            address: "10.42.0.1".parse().unwrap(),
-        });
-    }
-    #[cfg(target_os = "windows")]
-    {
-        return windows_hotspot::start(ui);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return Err(
-            "macOS hotspot adapter is not implemented yet. See docs/PLATFORM_SUPPORT.md.".into(),
-        );
-    }
-    #[allow(unreachable_code)]
-    Err("Unsupported platform".into())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn stop_hotspot(profile: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("nmcli")
-            .args(["connection", "down", "id", profile])
-            .output();
-        let _ = Command::new("nmcli")
-            .args(["connection", "delete", "id", profile])
-            .output();
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = profile;
-}
-
 async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         eprintln!("Console shutdown handler unavailable: {error}");
         std::future::pending::<()>().await;
     }
 }
-
-async fn serve(
-    bytes: Vec<u8>,
-    mime: &'static str,
-    hotspot: Hotspot,
-    cancel_tx: oneshot::Sender<()>,
-    cancel: oneshot::Receiver<()>,
-    ui: &ui::Ui,
-) {
-    let code = wifi_payload(&hotspot.ssid, &hotspot.password);
-    let stop = Arc::new(Mutex::new(Some(cancel_tx)));
-    let addr = SocketAddr::from((hotspot.address, 8080));
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(v) => v,
-        Err(e) => {
-            ui.status(format!("Could not bind local server: {e}"), false);
-            eprintln!("Could not bind local server: {e}");
+#[derive(PartialEq, Debug)]
+enum SessionOutcome {
+    Stopped,
+    UseCloud,
+}
+async fn wait_for_expiry(ui: &ui::Ui) {
+    loop {
+        if ui.state.image_expired() {
             return;
         }
-    };
-    let listener80 = match tokio::net::TcpListener::bind((hotspot.address, 80)).await {
-        Ok(listener) => {
-            ui.state.log("HTTP portal listener ready on port 80.");
-            Some(listener)
-        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+async fn serve(
+    bytes: Arc<Vec<u8>>,
+    network: local_network::LocalNetwork,
+    ui: &ui::Ui,
+) -> SessionOutcome {
+    let listener = match tokio::net::TcpListener::bind((network.address, 8080)).await {
+        Ok(listener) => listener,
         Err(error) => {
-            ui.state
-                .log(format!("Port 80 unavailable: {error}. Using port 8080."));
+            return if ui
+                .offer_cloud(format!("Could not start the LAN server: {error}"))
+                .await
+            {
+                SessionOutcome::UseCloud
+            } else {
+                SessionOutcome::Stopped
+            };
+        }
+    };
+    #[cfg(windows)]
+    let _http_rule = firewall::FirewallRule::open(network.address, "8080", false, ui.state.clone());
+    #[cfg(windows)]
+    let mut mdns_rule =
+        firewall::FirewallRule::open(network.address, "5353", true, ui.state.clone());
+    let announcement = match discovery::Announcement::start(network.address, 8080).await {
+        Ok(announcement) => Some(announcement),
+        Err(error) => {
+            ui.state.log(format!(
+                "Friendly hostname unavailable: {error}. The IP address QR is available."
+            ));
+            #[cfg(windows)]
+            drop(mdns_rule.take());
             None
         }
     };
-    let portal_url = if listener80.is_some() {
-        format!("http://{}/", hotspot.address)
-    } else {
-        format!("http://{}:8080/", hotspot.address)
-    };
-    ui.state.log(format!("Image server ready at {portal_url}"));
-    ui.state.log("Internet sharing uses Windows ICS. Automatic captive pop-up requires the network to route the phone's discovery probes here.");
-    #[cfg(windows)]
-    let _firewall = windows_hotspot::FirewallRule::open(hotspot.address, ui.state.clone());
+    let ip_url = format!("http://{}:8080/", network.address);
+    let url = announcement
+        .as_ref()
+        .map(|announcement| announcement.url(8080))
+        .unwrap_or_else(|| ip_url.clone());
+    ui.state.log(format!("LAN image server ready at {url}"));
+    ui.state.log(format!("IP fallback: {ip_url}"));
     let app = share_router(Share {
-        bytes: Arc::new(bytes),
-        mime,
-        portal_url: portal_url.clone(),
-        stop: stop.clone(),
+        bytes,
+        mime: "image/png",
+        confirmation: confirmation_id(),
+        network: network.clone(),
         ui: ui.state.clone(),
     });
-    let secondary_app = app.clone();
-    let secondary = async move {
-        match listener80 {
-            Some(listener) => axum::serve(listener, secondary_app).await,
-            None => std::future::pending::<std::io::Result<()>>().await,
-        }
-    };
+    if let Err(error) = ui.ready(&network.label, url, ip_url) {
+        ui.status(error, false);
+        return SessionOutcome::Stopped;
+    }
     let monitor = async {
-        #[cfg(windows)]
-        hotspot.session.monitor().await;
-        #[cfg(not(windows))]
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let waiting = {
+            let mut view = ui.state.view.lock().unwrap();
+            if !view.client_connected {
+                view.status =
+                "Still waiting. Try the IP address QR, or choose the cloud-folder option below."
+                    .into();
+                true
+            } else {
+                false
+            }
+        };
+        if waiting {
+            ui.state.log("No device request yet. Check Wi-Fi and firewall access, try the IP QR, or explicitly choose cloud fallback.");
+        }
         std::future::pending::<()>().await;
     };
-    match QrCode::new(code.as_bytes()) {
-        Ok(qr) => ui.ready(&hotspot.ssid, portal_url, qr),
-        Err(error) => {
-            ui.status(format!("Could not create Wi-Fi QR: {error}"), false);
-            return;
+    let names = async {
+        if let Some(announcement) = &announcement {
+            announcement.monitor(ui.state.clone(), 8080).await;
         }
-    }
-    tokio::select! {
-        result = axum::serve(listener,app) => {
-            if let Err(error) = result {
-                ui.status(format!("Sharing failed: {error}"), false);
+        std::future::pending::<()>().await;
+    };
+    let outcome = tokio::select! {
+        result = axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()) => {
+            if let Err(error) = result { ui.status(format!("Sharing failed: {error}"), false); }
+            SessionOutcome::Stopped
+        },
+        _ = monitor => SessionOutcome::Stopped,
+        _ = names => SessionOutcome::Stopped,
+        _ = shutdown_signal() => SessionOutcome::Stopped,
+        _ = ui.cancelled() => SessionOutcome::Stopped,
+        _ = ui.cloud_requested() => SessionOutcome::UseCloud,
+        _ = wait_for_expiry(ui) => {
+            ui.state.log("Screenshot timeout reached. The LAN image has been released.");
+            SessionOutcome::Stopped
+        },
+    };
+    ui.status("LAN sharing stopped.", false);
+    outcome
+}
+async fn serve_cloud(bytes: &[u8], ui: &ui::Ui) {
+    loop {
+        ui.status("Saving a copy to the selected sync folder…", true);
+        let settings = ui.state.view.lock().unwrap().cloud_settings.clone();
+        match ui.state.saved_copies.save(bytes, &settings) {
+            Ok(path) => {
+                ui.state.log(format!(
+                    "Saved {} to the chosen folder. The cloud client controls sync completion.",
+                    cloud::filename(&path)
+                ));
+                {
+                    let mut view = ui.state.view.lock().unwrap();
+                    view.cloud_active = true;
+                    view.saved_path = Some(path.clone());
+                    view.status = format!(
+                        "Saved {}. Wait for cloud sync, then open the shared link.",
+                        cloud::filename(&path)
+                    );
+                    view.cloud_message = "Copy a sharing link for this image from the provider, then choose Paste image link. A connected folder link opens the folder.".into();
+                }
+                if let Some(link) = settings.folder_link {
+                    ui.state.set_cloud_link(link, true);
+                }
+                let removed = async {
+                    loop {
+                        if ui.state.view.lock().unwrap().saved_path.is_none() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                };
+                tokio::select! { _=ui.cancelled()=>{}, _=shutdown_signal()=>{}, _=removed=>{} }
+                ui.status(
+                    "Cloud sharing stopped. Saved copies follow the cleanup options.",
+                    false,
+                );
                 return;
             }
-        },
-        result = secondary => {
-            if let Err(error) = result { ui.status(format!("Portal listener failed: {error}"), false); return; }
-        },
-        _ = monitor => {},
-        _ = cancel => {},
-        _ = shutdown_signal() => {},
-        _ = ui.cancelled() => {},
+            Err(error) => {
+                if !ui
+                    .offer_cloud(format!("Could not save to the cloud folder: {error}"))
+                    .await
+                {
+                    return;
+                }
+            }
+        }
     }
-    ui.status("Stopping sharing…", true);
-    drop(hotspot);
-    ui.status("Sharing stopped. Ready for another capture.", false);
-    println!("Sharing stopped.");
 }
-
-#[cfg(feature = "native-capture")]
-fn capture_primary() -> Result<Vec<u8>, String> {
-    let monitors = xcap::Monitor::all().map_err(|e| format!("Screen capture failed: {e}"))?;
-    let monitor = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| monitors.first())
-        .ok_or("No display monitor found")?;
-    let captured = monitor
-        .capture_image()
-        .map_err(|e| format!("Screen capture failed: {e}"))?;
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(captured)
-        .write_to(&mut png, ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
-    Ok(png.into_inner())
+async fn share_image(bytes: Arc<Vec<u8>>, ui: &ui::Ui) {
+    if ui.closed() {
+        return;
+    }
+    ui.status("Finding the existing local network…", true);
+    let outcome = match local_network::discover() {
+        Ok(network) => {
+            ui.state.log(format!(
+                "Using local network {} at {}.",
+                network.label, network.address
+            ));
+            serve(bytes.clone(), network, ui).await
+        }
+        Err(error) => {
+            if ui.offer_cloud(error).await {
+                SessionOutcome::UseCloud
+            } else {
+                SessionOutcome::Stopped
+            }
+        }
+    };
+    if outcome == SessionOutcome::UseCloud
+        && !ui.closed()
+        && !ui.state.stop.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        serve_cloud(&bytes, ui).await;
+    }
 }
-
-#[cfg(not(feature = "native-capture"))]
-fn capture_primary() -> Result<Vec<u8>, String> {
-    Err("Rebuild with --features native-capture to enable screen capture".into())
+fn capture_selected(
+    mode: ui::CaptureMode,
+    state: Arc<ui::State>,
+    position: Option<(i32, i32)>,
+    all_screens: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    match mode {
+        ui::CaptureMode::Screen => {
+            #[cfg(feature = "native-capture")]
+            {
+                screen_capture::capture_screen(position, all_screens).map(Some)
+            }
+            #[cfg(not(feature = "native-capture"))]
+            {
+                let _ = (position, all_screens);
+                Err("Rebuild with --features native-capture to enable screen capture".into())
+            }
+        }
+        ui::CaptureMode::Rectangle | ui::CaptureMode::Window => {
+            #[cfg(all(windows, feature = "native-capture"))]
+            {
+                capture_selection::capture(mode, state)
+            }
+            #[cfg(not(all(windows, feature = "native-capture")))]
+            {
+                let _ = state;
+                Err(
+                    "Rectangle and window selection require the Windows native-capture build"
+                        .into(),
+                )
+            }
+        }
+    }
 }
-
-fn hotkey_loop(tx: std::sync::mpsc::Sender<()>) {
-    let ctrl = Arc::new(Mutex::new(false));
-    let shift = Arc::new(Mutex::new(false));
-    let ctrl_cb = ctrl.clone();
-    let shift_cb = shift.clone();
+#[cfg(not(windows))]
+fn hotkey_loop(tx: std::sync::mpsc::Sender<()>, state: Arc<ui::State>) {
+    let mut control_left = false;
+    let mut control_right = false;
+    let mut alt_left = false;
+    let mut alt_right = false;
+    let mut print_screen_down = false;
+    let mut mouse_position = None;
     let _ = listen(move |event: Event| match event.event_type {
-        EventType::KeyPress(Key::ControlLeft | Key::ControlRight) => {
-            *ctrl_cb.lock().unwrap() = true
+        EventType::KeyPress(Key::ControlLeft) => control_left = true,
+        EventType::KeyRelease(Key::ControlLeft) => control_left = false,
+        EventType::KeyPress(Key::ControlRight) => control_right = true,
+        EventType::KeyRelease(Key::ControlRight) => control_right = false,
+        EventType::KeyPress(Key::Alt) => alt_left = true,
+        EventType::KeyRelease(Key::Alt) => alt_left = false,
+        EventType::KeyPress(Key::AltGr) => alt_right = true,
+        EventType::KeyRelease(Key::AltGr) => alt_right = false,
+        EventType::KeyPress(Key::PrintScreen) => {
+            if !print_screen_down && (control_left || control_right) && (alt_left || alt_right) {
+                state.request_capture(&tx, mouse_position);
+            }
+            print_screen_down = true;
         }
-        EventType::KeyRelease(Key::ControlLeft | Key::ControlRight) => {
-            *ctrl_cb.lock().unwrap() = false
-        }
-        EventType::KeyPress(Key::ShiftLeft | Key::ShiftRight) => *shift_cb.lock().unwrap() = true,
-        EventType::KeyRelease(Key::ShiftLeft | Key::ShiftRight) => {
-            *shift_cb.lock().unwrap() = false
-        }
-        EventType::KeyPress(Key::KeyS) if *ctrl_cb.lock().unwrap() && *shift_cb.lock().unwrap() => {
-            let _ = tx.send(());
-        }
+        EventType::KeyRelease(Key::PrintScreen) => print_screen_down = false,
+        EventType::MouseMove { x, y } => mouse_position = Some((x as i32, y as i32)),
         _ => {}
     });
 }
-
 #[tokio::main]
 async fn main() {
     #[cfg(windows)]
@@ -428,19 +449,28 @@ async fn main() {
         .map(|w| PathBuf::from(&w[1]));
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Snip2Phone\nUsage: snip2phone [--image path]\nDefault hotkey: Ctrl+Shift+S. Captures the primary display.\nUse --image to share a saved PNG/JPEG."
+            "Snip2Phone\nUsage: snip2phone [--image path] [--show] [--background]\nDefault hotkey: Ctrl+Alt+Print Screen. Uses the capture mode selected in the window.\nStarts in the Windows notification area. Use --show to open the window. Shares over your existing local network. Choose the cloud-folder option explicitly if LAN access fails. Use --image to share a saved PNG/JPEG."
         );
         return;
     }
+    #[cfg(windows)]
+    if input.is_none()
+        && tray::open_existing(
+            args.iter().any(|arg| arg == "--show") || !args.iter().any(|arg| arg == "--background"),
+        )
+    {
+        return;
+    }
     let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel();
-    let ui = ui::Ui::new(hotkey_tx.clone());
+    let start_hidden = !args.iter().any(|arg| arg == "--show")
+        && (input.is_none() || args.iter().any(|arg| arg == "--background"));
+    let ui = ui::Ui::new(hotkey_tx.clone(), start_hidden);
     ui.state.log(
-        "Snip2Phone ready. Activity stays in memory; Wi-Fi passwords and QR payloads are excluded.",
+        "Snip2Phone ready. Activity stays in memory; Image contents and cloud links are excluded.",
     );
     run(input, hotkey_tx, hotkey_rx, &ui).await;
     ui.wait();
 }
-
 async fn run(
     input: Option<PathBuf>,
     hotkey_tx: std::sync::mpsc::Sender<()>,
@@ -448,8 +478,14 @@ async fn run(
     ui: &ui::Ui,
 ) {
     if input.is_none() {
-        thread::spawn(move || hotkey_loop(hotkey_tx));
-        println!("Snip2Phone hotkey listener started (Ctrl+Shift+S). Press Ctrl+C to exit.");
+        let state = ui.state.clone();
+        thread::spawn(move || {
+            #[cfg(windows)]
+            hotkey::run(hotkey_tx, state);
+            #[cfg(not(windows))]
+            hotkey_loop(hotkey_tx, state);
+        });
+        println!("Snip2Phone hotkey listener started. Press Ctrl+C to exit.");
     }
     loop {
         if ui.closed() {
@@ -468,9 +504,45 @@ async fn run(
             match hotkey_rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(()) => {
                     ui.reset_stop();
-                    ui.status("Capturing primary display…", true);
-                    match capture_primary() {
-                        Ok(b) => b,
+                    let (mode, all_screens, position) = {
+                        let mut view = ui.state.view.lock().unwrap();
+                        (
+                            view.capture_mode,
+                            view.all_screens,
+                            view.capture_position
+                                .take()
+                                .or_else(screen_capture::cursor_position),
+                        )
+                    };
+                    let instruction = match mode {
+                        ui::CaptureMode::Screen => {
+                            if all_screens {
+                                "Capturing all screens…"
+                            } else {
+                                "Capturing the monitor under the mouse…"
+                            }
+                        }
+                        ui::CaptureMode::Rectangle => {
+                            "Drag a rectangle on the screen. Esc cancels."
+                        }
+                        ui::CaptureMode::Window => "Click the window to capture. Esc cancels.",
+                    };
+                    ui.status(instruction, true);
+                    if let Err(error) = ui.prepare_capture().await {
+                        ui.restore_after_capture();
+                        ui.status(error, false);
+                        continue;
+                    }
+                    let captured = capture_selected(mode, ui.state.clone(), position, all_screens);
+                    ui.restore_after_capture();
+                    // Ignore capture presses queued while the selector was open.
+                    while hotkey_rx.try_recv().is_ok() {}
+                    match captured {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            ui.status("Capture cancelled. Choose a mode and try again.", false);
+                            continue;
+                        }
                         Err(e) => {
                             ui.status(e.clone(), false);
                             eprintln!("{e}");
@@ -499,118 +571,153 @@ async fn run(
             eprintln!("Could not convert image to PNG");
             return;
         }
-        ui.status("Starting Wi-Fi hotspot…", true);
-        let hotspot = match start_hotspot(ui) {
-            Ok(p) => p,
-            Err(e) => {
-                ui.status(format!("Could not start Wi-Fi hotspot: {e}"), false);
-                eprintln!("Could not start Wi-Fi hotspot: {e}");
-                return;
-            }
-        };
-        if ui.closed() || ui.state.stop.load(std::sync::atomic::Ordering::Relaxed) {
-            drop(hotspot);
-            ui.status("Sharing cancelled.", false);
-            if input.is_some() {
-                return;
-            }
-            continue;
-        }
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        serve(
-            png.into_inner(),
-            "image/png",
-            hotspot,
-            cancel_tx,
-            cancel_rx,
-            ui,
-        )
-        .await;
+        share_image(Arc::new(png.into_inner()), ui).await;
         if input.is_some() {
             break;
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn emits_valid_wpa_qr_payload_for_generated_safe_values() {
-        let payload = wifi_payload("Snip2Phone-Ab12", "mypass01234567");
-        assert_eq!(payload, "WIFI:T:WPA;S:Snip2Phone-Ab12;P:mypass01234567;;");
-        assert!(QrCode::new(payload.as_bytes()).is_ok());
-    }
-    #[test]
-    fn random_tokens_have_requested_length_and_safe_charset() {
-        let token = random_token(48);
-        assert_eq!(token.len(), 48);
-        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
-    }
-    #[test]
-    fn wifi_qr_fields_do_not_allow_delimiter_injection() {
-        assert_eq!(
-            wifi_payload("bad;S:evil", "p;T:nop"),
-            r"WIFI:T:WPA;S:bad\;S\:evil;P:p\;T\:nop;;"
-        );
-    }
-    #[test]
-    fn generated_password_is_long_enough_for_wpa() {
-        assert!(random_token(14).len() >= 8);
-    }
     #[tokio::test]
-    async fn captive_probes_redirect_to_the_image_page_and_log_without_query_data() {
+    async fn local_network_client_can_open_and_download_the_image() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let ui = ui::State::new();
-        let (tx, _rx) = oneshot::channel();
+        ui.view.lock().unwrap().qr = Some(qrcode::QrCode::new(b"http://image.local/").unwrap());
         let share = Share {
-            bytes: Arc::new(vec![1, 2, 3]),
+            bytes: Arc::new(vec![137, 80, 78, 71]),
             mime: "image/png",
-            portal_url: "http://192.168.137.1/".into(),
+            confirmation: "test-session".into(),
+            network: local_network::LocalNetwork {
+                address: "192.168.4.20".parse().unwrap(),
+                prefix: Some(23),
+                label: "Existing Wi-Fi".into(),
+            },
             ui: ui.clone(),
-            stop: Arc::new(Mutex::new(Some(tx))),
         };
+        // Model a phone on the adjacent /24 within this actual /23 LAN.
+        let app = share_router(share).layer(axum::Extension(ConnectInfo(
+            "192.168.5.42:34567".parse::<SocketAddr>().unwrap(),
+        )));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, share_router(share)).await.unwrap() });
-        for path in [
-            "/generate_204",
-            "/gen_204",
-            "/hotspot-detect.html",
-            "/library/test/success.html",
-        ] {
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for path in ["/", "/image", "/download"] {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            stream.write_all(format!("GET {path}?secret=excluded HTTP/1.1\r\nHost: captive.example\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with("HTTP/1.1 307"), "{response}");
+            stream
+                .write_all(
+                    format!(
+                        "GET {path} HTTP/1.1\r\nHost: image.local\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            if path == "/" {
+                assert!(String::from_utf8_lossy(&response).contains("Your screenshot is here."));
+            } else {
+                assert!(response.ends_with(&[137, 80, 78, 71]));
+            }
+        }
+        assert!(
+            ui.view.lock().unwrap().image_opened_at.is_none(),
+            "GET requests alone cannot prove the image was displayed"
+        );
+        for (extra_header, expected) in
+            [("", "400"), ("X-Snip2Phone-Image: test-session\r\n", "204")]
+        {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("POST /opened HTTP/1.1\r\nHost: image.local\r\n{extra_header}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
             assert!(
-                response
-                    .to_lowercase()
-                    .contains("location: http://192.168.137.1/")
+                String::from_utf8_lossy(&response).starts_with(&format!("HTTP/1.1 {expected}"))
             );
         }
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: portal.example\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut page = String::new();
-        stream.read_to_string(&mut page).await.unwrap();
-        assert!(page.contains("Your clipped image") && page.contains("/download"));
-        let log = ui
-            .view
-            .lock()
-            .unwrap()
-            .logs
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(log.contains("Android captive-portal HTTP probe"));
-        assert!(log.contains("Apple captive-portal HTTP probe"));
-        assert!(!log.contains("secret") && !log.contains("excluded"));
+        assert!(ui.view.lock().unwrap().image_opened_at.is_some());
+        let view = ui.view.lock().unwrap();
+        assert!(view.client_connected);
+        assert!(
+            view.logs
+                .iter()
+                .any(|line| line.contains("same IPv4 subnet"))
+        );
         server.abort();
+    }
+    #[tokio::test]
+    async fn local_browser_confirmation_does_not_count_as_a_phone_open() {
+        let state = ui::State::new();
+        state.view.lock().unwrap().qr = Some(qrcode::QrCode::new(b"http://image.local/").unwrap());
+        let share = Share {
+            bytes: Arc::new(Vec::new()),
+            mime: "image/png",
+            confirmation: "test-session".into(),
+            ui: state.clone(),
+            network: local_network::LocalNetwork {
+                address: "192.168.4.20".parse().unwrap(),
+                prefix: Some(24),
+                label: "Test".into(),
+            },
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-snip2phone-image", "test-session".parse().unwrap());
+        for peer in [
+            "127.0.0.1:1234",
+            "192.168.4.20:1234",
+            "[::ffff:192.168.4.20]:1234",
+        ] {
+            assert_eq!(
+                opened(
+                    State(share.clone()),
+                    ConnectInfo(peer.parse().unwrap()),
+                    headers.clone()
+                )
+                .await,
+                StatusCode::NO_CONTENT
+            );
+            assert!(state.view.lock().unwrap().image_opened_at.is_none());
+        }
+        opened(
+            State(share.clone()),
+            ConnectInfo("192.168.4.42:1234".parse().unwrap()),
+            headers.clone(),
+        )
+        .await;
+        let first = state.view.lock().unwrap().image_opened_at;
+        assert!(first.is_some());
+        opened(
+            State(share),
+            ConnectInfo("192.168.4.42:1234".parse().unwrap()),
+            headers,
+        )
+        .await;
+        assert_eq!(state.view.lock().unwrap().image_opened_at, first);
+    }
+
+    #[test]
+    fn host_checks_do_not_claim_a_phone_connected_and_routed_clients_remain_reachable() {
+        let ui = ui::State::new();
+        let share = Share {
+            bytes: Arc::new(Vec::new()),
+            mime: "image/png",
+            confirmation: "test-session".into(),
+            network: local_network::LocalNetwork {
+                address: "192.168.4.20".parse().unwrap(),
+                prefix: Some(24),
+                label: "Test network".into(),
+            },
+            ui: ui.clone(),
+        };
+        share.observe_peer("127.0.0.1:1234".parse().unwrap());
+        share.observe_peer("192.168.4.20:1234".parse().unwrap());
+        assert!(!ui.view.lock().unwrap().client_connected);
+        share.observe_peer("192.168.5.42:1234".parse().unwrap());
+        let view = ui.view.lock().unwrap();
+        assert!(view.client_connected);
+        assert!(view.logs.iter().any(|line| line.contains("routed network")));
     }
 }
