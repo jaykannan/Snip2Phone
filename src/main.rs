@@ -7,6 +7,12 @@ mod discovery;
 mod firewall;
 #[cfg(windows)]
 mod hotkey;
+#[cfg(target_os = "linux")]
+mod linux_capture;
+#[cfg(target_os = "linux")]
+mod linux_hotkey;
+#[cfg(target_os = "linux")]
+mod linux_startup;
 mod local_network;
 mod screen_capture;
 #[cfg(windows)]
@@ -394,7 +400,15 @@ fn capture_selected(
             {
                 capture_selection::capture(mode, state)
             }
-            #[cfg(not(all(windows, feature = "native-capture")))]
+            #[cfg(all(target_os = "linux", feature = "native-capture"))]
+            {
+                let _ = state;
+                linux_capture::capture(mode)
+            }
+            #[cfg(not(any(
+                all(windows, feature = "native-capture"),
+                all(target_os = "linux", feature = "native-capture")
+            )))]
             {
                 let _ = state;
                 Err(
@@ -405,7 +419,66 @@ fn capture_selected(
         }
     }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hotkey_loop(tx: std::sync::mpsc::Sender<()>, state: Arc<ui::State>) {
+    let mut control_left = false;
+    let mut control_right = false;
+    let mut alt_left = false;
+    let mut alt_right = false;
+    let mut shift_left = false;
+    let mut shift_right = false;
+    let mut super_left = false;
+    let mut super_right = false;
+    let mut trigger_down = false;
+    let mut mouse_position = None;
+    let listener_state = state.clone();
+    let result = listen(move |event: Event| match event.event_type {
+        EventType::KeyPress(Key::ControlLeft) => control_left = true,
+        EventType::KeyRelease(Key::ControlLeft) => control_left = false,
+        EventType::KeyPress(Key::ControlRight) => control_right = true,
+        EventType::KeyRelease(Key::ControlRight) => control_right = false,
+        EventType::KeyPress(Key::Alt) => alt_left = true,
+        EventType::KeyRelease(Key::Alt) => alt_left = false,
+        EventType::KeyPress(Key::AltGr) => alt_right = true,
+        EventType::KeyRelease(Key::AltGr) => alt_right = false,
+        EventType::KeyPress(Key::ShiftLeft) => shift_left = true,
+        EventType::KeyRelease(Key::ShiftLeft) => shift_left = false,
+        EventType::KeyPress(Key::ShiftRight) => shift_right = true,
+        EventType::KeyRelease(Key::ShiftRight) => shift_right = false,
+        EventType::KeyPress(Key::MetaLeft) => super_left = true,
+        EventType::KeyRelease(Key::MetaLeft) => super_left = false,
+        EventType::KeyPress(Key::MetaRight) => super_right = true,
+        EventType::KeyRelease(Key::MetaRight) => super_right = false,
+        EventType::KeyPress(key) => {
+            let shortcut = state.linux_hotkey.lock().unwrap().clone();
+            if !trigger_down
+                && shortcut.matches(
+                    key,
+                    control_left || control_right,
+                    alt_left || alt_right,
+                    shift_left || shift_right,
+                    super_left || super_right,
+                )
+            {
+                trigger_down = true;
+                state.request_capture(&tx, mouse_position);
+            }
+        }
+        EventType::KeyRelease(key) => {
+            if state.linux_hotkey.lock().unwrap().matches_key(key) {
+                trigger_down = false;
+            }
+        }
+        EventType::MouseMove { x, y } => mouse_position = Some((x as i32, y as i32)),
+        _ => {}
+    });
+    if let Err(error) = result {
+        listener_state.log(format!(
+            "Global shortcut listener is unavailable: {error:?}. Use Capture now in the app."
+        ));
+    }
+}
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn hotkey_loop(tx: std::sync::mpsc::Sender<()>, state: Arc<ui::State>) {
     let mut control_left = false;
     let mut control_right = false;
@@ -462,8 +535,12 @@ async fn main() {
         return;
     }
     let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel();
+    #[cfg(windows)]
     let start_hidden = !args.iter().any(|arg| arg == "--show")
         && (input.is_none() || args.iter().any(|arg| arg == "--background"));
+    #[cfg(not(windows))]
+    let start_hidden =
+        args.iter().any(|arg| arg == "--background") && !args.iter().any(|arg| arg == "--show");
     let ui = ui::Ui::new(hotkey_tx.clone(), start_hidden);
     ui.state.log(
         "Snip2Phone ready. Activity stays in memory; Image contents and cloud links are excluded.",
