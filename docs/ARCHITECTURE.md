@@ -27,3 +27,9 @@ The custom Close/minimize buttons and native window-close callback hide the wind
 `startup` reads and edits only `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Snip2Phone`. There is no default registration. A checked option writes the quoted absolute current EXE path plus `--background`; disabling removes only that value. The checkbox reflects the actual registry entry, with errors shown in the UI. No startup JSON flag can drift from the registration.
 
 Subsequent non-image launches look up the existing tray helper and request Open instead of starting another hotkey listener. Explicit `--background` relaunches leave an existing instance hidden. Diagnostic `--image` launches remain separate.
+
+## Release/update lifecycle
+
+`updater` uses a blocking reqwest client on its own worker thread, semver comparisons, SHA-256 verification and atomic tempfile staging. State/UI updates hold the view mutex only around small state changes. Stable GitHub assets are selected by exact version, architecture and installation kind. The worker never installs a running share. Exit handling runs after the GPUI thread and sharing worker finish: portable copies use self-replace, installed copies launch a copied MSI helper that waits for the parent process before invoking Windows Installer. A ready payload/target/hash manifest supports restarting after interruption. See [Releasing](RELEASING.md).
+
+The tag-triggered release workflow stamps the build checkout's Cargo manifest/lock, embeds Windows VERSIONINFO and builds a WiX per-user MSI with a stable UpgradeCode. Both installation formats are published together with checksums only after build/test/version validation.

@@ -68,6 +68,129 @@ fn button(
         })
         .child(label)
 }
+fn release_notes_dialog(
+    state: Arc<State>,
+    notes: &crate::updater::ReleaseNotes,
+) -> impl IntoElement {
+    let close_state = state.clone();
+    let backdrop_state = state.clone();
+    let url = notes.url();
+    let mut body = div()
+        .id("release-notes-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .text_color(rgb(TEXT));
+    for line in notes.body.lines().take(400) {
+        let trimmed = line.trim_start();
+        let heading = trimmed.starts_with('#');
+        let text = if heading {
+            trimmed.trim_start_matches('#').trim_start().to_string()
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            format!("• {item}")
+        } else {
+            line.to_string()
+        };
+        body = body.child(
+            div()
+                .min_h(px(if text.is_empty() { 10. } else { 20. }))
+                .when(heading, |line| {
+                    line.mt_3()
+                        .mb_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(MINT))
+                })
+                .child(text),
+        );
+    }
+    if notes.body.lines().count() > 400 {
+        body = body.child(
+            div()
+                .mt_3()
+                .text_color(rgb(MUTED))
+                .child("Open GitHub for the complete release notes."),
+        );
+    }
+    div()
+        .id("release-notes-overlay")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_5()
+        .bg(gpui::rgba(0x000000b8))
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            backdrop_state.view.lock().unwrap().updates.notes_open = false;
+            cx.refresh_windows();
+        })
+        .child(
+            div()
+                .id("release-notes-card")
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .h_full()
+                .max_h(px(540.))
+                .p_4()
+                .rounded_xl()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .shadow_lg()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(MINT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("WHAT’S NEW · v{}", notes.version)),
+                        )
+                        .child(
+                            button("close-release-notes", "×", true, false, move |_, cx| {
+                                close_state.view.lock().unwrap().updates.notes_open = false;
+                                cx.refresh_windows();
+                            })
+                            .h(px(28.))
+                            .px_2(),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(notes.title.clone()),
+                )
+                .child(body)
+                .child(
+                    button(
+                        "open-release-on-github",
+                        "View on GitHub",
+                        true,
+                        false,
+                        move |_, cx| cx.open_url(&url),
+                    )
+                    .h(px(34.)),
+                ),
+        )
+}
+
 fn capture_mode_icon(mode: CaptureMode, selected: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -470,7 +593,11 @@ impl ShareWindow {
                 div()
                     .id(id)
                     .flex_1()
-                    .py_2()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(32.))
                     .rounded_md()
                     .text_center()
                     .text_size(px(12.))
@@ -478,12 +605,12 @@ impl ShareWindow {
                     .bg(rgb(if selected { 0x303d46 } else { 0x0e1318 }))
                     .text_color(rgb(if selected { TEXT } else { MUTED }))
                     .cursor_pointer()
-                    .hover(|element| element.text_color(rgb(TEXT)))
+                    .hover(|element| element.font_weight(FontWeight::BOLD))
                     .on_click(move |_, _, cx| {
                         state.view.lock().unwrap().use_ip_address = use_ip_address;
                         cx.refresh_windows();
                     })
-                    .child(label),
+                    .child(div().w_full().text_center().child(label)),
             );
         }
         tabs
@@ -832,6 +959,106 @@ impl Render for ShareWindow {
             }),
         );
         content = content.child(self.cloud_settings(&view));
+        let update_state = self.state.clone();
+        let check_state = self.state.clone();
+        let download_state = self.state.clone();
+        let install_state = self.state.clone();
+        let ready = view.updates.ready();
+        let mut update_panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Updates · v{}", env!("CARGO_PKG_VERSION"))),
+            )
+            .when(crate::updater::ENABLED, |panel| {
+                panel.child(checkbox(
+                    "automatic-updates",
+                    "Automatically download updates",
+                    view.updates.automatic,
+                    move |_, cx| {
+                        let automatic = !update_state.view.lock().unwrap().updates.automatic;
+                        crate::updater::set_automatic(&update_state, automatic);
+                        cx.refresh_windows();
+                    },
+                ))
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(view.updates.message.clone()),
+            )
+            .child(
+                button(
+                    "check-updates",
+                    "Check for updates",
+                    crate::updater::ENABLED && !view.updates.working,
+                    false,
+                    move |_, _| {
+                        check_state.update_check.store(true, Ordering::Relaxed);
+                    },
+                )
+                .h(px(32.)),
+            );
+        if ready {
+            update_panel = update_panel.child(
+                button(
+                    "install-update",
+                    "Install and restart",
+                    !view.busy && !view.recording_hotkey && !view.updates.working,
+                    true,
+                    move |_, _| {
+                        crate::updater::request_install(&install_state);
+                    },
+                )
+                .h(px(32.)),
+            );
+        } else if view.updates.available.is_some() {
+            update_panel = update_panel.child(
+                button(
+                    "download-update",
+                    "Download update",
+                    !view.updates.working,
+                    true,
+                    move |_, _| {
+                        download_state
+                            .update_download
+                            .store(true, Ordering::Relaxed);
+                    },
+                )
+                .h(px(32.)),
+            );
+        }
+        let notes_state = self.state.clone();
+        let has_notes = view.updates.notes.is_some();
+        update_panel = update_panel.child(
+            button(
+                "release-notes",
+                "Release notes",
+                true,
+                false,
+                move |_, cx| {
+                    if has_notes {
+                        notes_state.view.lock().unwrap().updates.notes_open = true;
+                        cx.refresh_windows();
+                    } else {
+                        cx.open_url(crate::updater::RELEASES);
+                    }
+                },
+            )
+            .h(px(30.)),
+        );
+        content = content.child(update_panel);
         let startup_state = self.state.clone();
         let quit_state = self.state.clone();
         content = content.child(div().flex_none().flex().flex_col().gap_2().p_3().rounded_lg()
@@ -907,10 +1134,27 @@ impl Render for ShareWindow {
             activity = activity.child(lines);
         }
         content = content.child(activity);
+        let notes = view.updates.notes.clone();
+        let notes_open = view.updates.notes_open;
+        let indicator_state = self.state.clone();
+        let escape_state = self.state.clone();
         div()
+            .id("app-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(move |event, _, cx| {
+                if event.keystroke.key == "escape" {
+                    let mut view = escape_state.view.lock().unwrap();
+                    if view.updates.notes_open {
+                        view.updates.notes_open = false;
+                        drop(view);
+                        cx.stop_propagation();
+                        cx.refresh_windows();
+                    }
+                }
+            })
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
             .font_family("Segoe UI")
@@ -940,7 +1184,35 @@ impl Render for ShareWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
+                            .when_some(notes.as_ref(), |header, notes| {
+                                header.child(
+                                    button(
+                                        "update-version-indicator",
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(div().size(px(5.)).rounded_full().bg(rgb(MINT)))
+                                            .child(format!("v{}", notes.version)),
+                                        true,
+                                        false,
+                                        move |_, cx| {
+                                            indicator_state
+                                                .view
+                                                .lock()
+                                                .unwrap()
+                                                .updates
+                                                .notes_open = true;
+                                            cx.refresh_windows();
+                                        },
+                                    )
+                                    .h(px(26.))
+                                    .px_2()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(MINT)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -980,6 +1252,11 @@ impl Render for ShareWindow {
                     ),
             )
             .child(content)
+            .when(notes_open, |root| {
+                root.when_some(notes.as_ref(), |root, notes| {
+                    root.child(release_notes_dialog(self.state.clone(), notes))
+                })
+            })
     }
 }
 pub(super) fn run(
