@@ -22,15 +22,18 @@ pub(crate) struct Hotkey {
 
 impl Default for Hotkey {
     fn default() -> Self {
-        Self {
-            modifiers: MOD_CONTROL.0 | MOD_ALT.0,
-            key: VK_SNAPSHOT.0 as u32,
-            key_name: "Print Screen".into(),
-        }
+        Self::for_development(cfg!(debug_assertions))
     }
 }
 
 impl Hotkey {
+    fn for_development(development: bool) -> Self {
+        Self {
+            modifiers: MOD_CONTROL.0 | if development { MOD_SHIFT.0 } else { MOD_ALT.0 },
+            key: VK_SNAPSHOT.0 as u32,
+            key_name: "Print Screen".into(),
+        }
+    }
     pub fn label(&self) -> String {
         let mut parts = Vec::new();
         for (flag, name) in [
@@ -47,6 +50,12 @@ impl Hotkey {
         parts.join(" + ")
     }
     fn register(&self, id: i32) -> windows::core::Result<()> {
+        if self.windows_snipping_shortcut() {
+            return Err(windows::core::Error::new(
+                E_INVALIDARG,
+                "Win+Shift+S belongs to Windows Snipping Tool. Choose another capture shortcut.",
+            ));
+        }
         unsafe {
             RegisterHotKey(
                 None,
@@ -56,12 +65,13 @@ impl Hotkey {
             )
         }
     }
+    fn windows_snipping_shortcut(&self) -> bool {
+        self.key == b'S' as u32 && self.modifiers == (MOD_WIN.0 | MOD_SHIFT.0)
+    }
 }
 
 fn settings_path() -> Result<PathBuf, String> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("Snip2Phone/hotkey.json"))
-        .ok_or_else(|| "LOCALAPPDATA is unavailable".into())
+    Ok(crate::session::current().data_dir.join("hotkey.json"))
 }
 
 pub(crate) fn load() -> Result<Hotkey, String> {
@@ -76,6 +86,9 @@ fn load_from(path: PathBuf) -> Result<Hotkey, String> {
     };
     let hotkey: Hotkey = serde_json::from_slice(&contents).map_err(|error| error.to_string())?;
     let supported = MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0;
+    if hotkey.windows_snipping_shortcut() {
+        return Err("Win+Shift+S is reserved for Windows Snipping Tool; using the default capture shortcut.".into());
+    }
     if !(1..=254).contains(&hotkey.key)
         || is_modifier(hotkey.key)
         || hotkey.modifiers & !supported != 0
@@ -213,17 +226,26 @@ fn message(state: &State, text: String) {
 
 pub(crate) fn run(capture: Sender<()>, state: Arc<State>) {
     let mut binding = state.view.lock().unwrap().hotkey.clone();
-    let mut active = match binding.register(1) {
-        Ok(()) => {
-            message(&state, format!("Shortcut ready: {}", binding.label()));
-            Some(1)
-        }
-        Err(error) => {
-            message(
-                &state,
-                format!("Shortcut unavailable: {error}. Choose Change hotkey."),
-            );
-            None
+    let mut tool_mode = state.tool2phone_enabled.load(Ordering::Relaxed);
+    let mut active = if tool_mode {
+        message(
+            &state,
+            "Capture shortcut paused in Tool2Phone mode. Windows owns Win+Shift+S.".into(),
+        );
+        None
+    } else {
+        match binding.register(1) {
+            Ok(()) => {
+                message(&state, format!("Shortcut ready: {}", binding.label()));
+                Some(1)
+            }
+            Err(error) => {
+                message(
+                    &state,
+                    format!("Shortcut unavailable: {error}. Choose Change hotkey."),
+                );
+                None
+            }
         }
     };
     let mut hook: Option<HHOOK> = None;
@@ -261,7 +283,36 @@ pub(crate) fn run(capture: Sender<()>, state: Arc<State>) {
             state.request_capture(&capture, crate::screen_capture::cursor_position());
         }
         if event.message == WM_TIMER {
-            let recording = state.view.lock().unwrap().recording_hotkey;
+            let next_mode = state.tool2phone_enabled.load(Ordering::Relaxed);
+            if next_mode != tool_mode {
+                tool_mode = next_mode;
+                if tool_mode {
+                    if let Some(id) = active.take() {
+                        unsafe {
+                            let _ = UnregisterHotKey(None, id);
+                        }
+                    }
+                    message(
+                        &state,
+                        "Capture shortcut paused in Tool2Phone mode. Windows owns Win+Shift+S."
+                            .into(),
+                    );
+                } else {
+                    match binding.register(1) {
+                        Ok(()) => {
+                            active = Some(1);
+                            message(&state, format!("Shortcut ready: {}", binding.label()));
+                        }
+                        Err(error) => message(
+                            &state,
+                            format!(
+                                "Could not restore capture shortcut: {error}. Choose Change hotkey or Capture."
+                            ),
+                        ),
+                    }
+                }
+            }
+            let recording = !tool_mode && state.view.lock().unwrap().recording_hotkey;
             if recording && hook.is_none() {
                 RECORDER.with(|recorder| {
                     let mut recorder = recorder.borrow_mut();
@@ -304,7 +355,11 @@ pub(crate) fn run(capture: Sender<()>, state: Arc<State>) {
                     let _ = UnhookWindowsHookEx(installed);
                 }
             }
-            let pending = state.view.lock().unwrap().pending_hotkey.take();
+            let pending = if tool_mode {
+                None
+            } else {
+                state.view.lock().unwrap().pending_hotkey.take()
+            };
             if let Some(next) = pending {
                 if active.is_some()
                     && next.modifiers == binding.modifiers
@@ -374,6 +429,43 @@ pub(crate) fn run(capture: Sender<()>, state: Arc<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_snipping_shortcut_cannot_be_registered_or_loaded_as_native_capture() {
+        let binding = Hotkey {
+            modifiers: MOD_WIN.0 | MOD_SHIFT.0,
+            key: b'S' as u32,
+            key_name: "S".into(),
+        };
+        assert_eq!(binding.register(103).unwrap_err().code(), E_INVALIDARG);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("hotkey.json");
+        save_to(&binding, path.clone()).unwrap();
+        assert!(
+            load_from(path)
+                .err()
+                .expect("Windows' snipping shortcut must be rejected")
+                .contains("reserved for Windows Snipping Tool")
+        );
+    }
+
+    #[test]
+    fn debug_and_release_default_shortcuts_are_distinct() {
+        let debug = Hotkey::for_development(true);
+        let release = Hotkey::for_development(false);
+        assert_eq!(debug.label(), "Ctrl + Shift + Print Screen");
+        assert_eq!(release.label(), "Ctrl + Alt + Print Screen");
+        assert_ne!(debug.modifiers, release.modifiers);
+        assert_eq!(debug.key, release.key);
+        assert_eq!(
+            Hotkey::default().modifiers,
+            if cfg!(debug_assertions) {
+                debug.modifiers
+            } else {
+                release.modifiers
+            }
+        );
+    }
 
     fn recorder() -> Arc<State> {
         let state = State::new();

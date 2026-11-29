@@ -11,7 +11,9 @@ native-capture = ["dep:xcap"]
 
 [dependencies]
 axum = "0.8"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+futures-util = "0.3"
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 qrcode = "0.14"
 mdns-sd = "=0.21.3"
 serde = { version = "1", features = ["derive"] }
@@ -23,13 +25,14 @@ tokio = { version = "1", features = ["full"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
+windows-core = "0.62"
 winreg = "0.56"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 semver = "1"
 sha2 = "0.10"
 self-replace = "1.5"
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
-windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Console", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Console", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Security", "UI_Notifications", "Data_Xml_Dom", "Foundation", "Win32_System_WinRT", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Notifications"] }
 
 [target.'cfg(not(windows))'.dependencies]
 rdev = "0.5"

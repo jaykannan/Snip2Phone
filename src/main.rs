@@ -8,9 +8,16 @@ mod firewall;
 #[cfg(windows)]
 mod hotkey;
 mod local_network;
+mod receive;
 mod screen_capture;
 #[cfg(windows)]
+mod session;
+#[cfg(windows)]
 mod startup;
+#[cfg(windows)]
+mod toast;
+#[cfg(windows)]
+mod tool2phone;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -21,7 +28,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
-    response::Html,
+    response::{Html, IntoResponse},
     routing::{get, post},
 };
 use image::ImageFormat;
@@ -41,21 +48,25 @@ struct Share {
     bytes: Arc<Vec<u8>>,
     mime: &'static str,
     confirmation: Arc<str>,
+    tool_mode: bool,
+    active: Arc<std::sync::atomic::AtomicBool>,
     network: local_network::LocalNetwork,
     ui: Arc<ui::State>,
 }
-fn confirmation_id() -> Arc<str> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    format!(
-        "{:x}-{:x}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
-    .into()
+struct ActiveShare(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for ActiveShare {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+fn confirmation_id() -> Result<Arc<str>, String> {
+    let mut random = [0u8; 24];
+    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+    Ok(random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        .into())
 }
 
 impl Share {
@@ -69,7 +80,12 @@ impl Share {
             return;
         }
         view.client_connected = true;
-        view.status = "Device connected. Open the image and download it on your phone.".into();
+        view.status = if view.receiving_only {
+            "Phone connected. Ready to receive files or text."
+        } else {
+            "Device connected. Open the image, or send files and text back to this computer."
+        }
+        .into();
         drop(view);
         let relation = match self.network.contains(address) {
             Some(true) => "on the same IPv4 subnet",
@@ -107,7 +123,51 @@ async fn home(State(share): State<Share>) -> Html<String> {
             .replace("{{icon}}", include_str!("../assets/snip2phone.svg"))
             .replace("{{details}}", &details)
             .replace("{{cleanup}}", &cleanup)
-            .replace("{{confirmation}}", &share.confirmation),
+            .replace("{{confirmation}}", &share.confirmation)
+            .replace(
+                "{{heading}}",
+                if share.bytes.is_empty() {
+                    "Send to your computer."
+                } else {
+                    "Your screenshot is here."
+                },
+            )
+            .replace(
+                "{{intro}}",
+                if share.bytes.is_empty() {
+                    "Send photos, videos or a text note directly to this computer."
+                } else {
+                    "Save it to your phone, or send something back to your computer."
+                },
+            )
+            .replace(
+                "{{outgoing_hidden}}",
+                if share.bytes.is_empty() { "hidden" } else { "" },
+            )
+            .replace(
+                "{{image_src}}",
+                if share.bytes.is_empty() {
+                    ""
+                } else {
+                    "src=\"/image\""
+                },
+            )
+            .replace(
+                "{{has_image}}",
+                if share.bytes.is_empty() {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .replace(
+                "{{receive_mode}}",
+                if share.tool_mode {
+                    "Tool2Phone"
+                } else {
+                    "Snip2Phone"
+                },
+            ),
     )
 }
 async fn opened(
@@ -115,6 +175,9 @@ async fn opened(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> StatusCode {
+    if share.bytes.is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
     if headers
         .get("x-snip2phone-image")
         .and_then(|value| value.to_str().ok())
@@ -133,6 +196,9 @@ async fn request_log(
     request: Request,
     next: Next,
 ) -> axum::response::Response {
+    if !share.active.load(std::sync::atomic::Ordering::Relaxed) {
+        return StatusCode::GONE.into_response();
+    }
     if let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
         share.observe_peer(*peer);
     }
@@ -140,6 +206,8 @@ async fn request_log(
         "/image" => "Image preview requested",
         "/download" => "PNG download requested",
         "/opened" => "Image-open confirmation received",
+        "/upload" => "Incoming file upload",
+        "/text" => "Incoming text note",
         _ => "Image landing page requested",
     };
     let mut response = next.run(request).await;
@@ -158,20 +226,26 @@ fn share_router(share: Share) -> Router {
         .route("/image", get(image))
         .route("/download", get(download))
         .route("/opened", post(opened))
+        .route("/upload", post(receive::upload))
+        .route("/text", post(receive::text))
         .with_state(share)
         .layer(middleware::from_fn_with_state(log, request_log))
 }
-async fn image(State(share): State<Share>) -> ([(header::HeaderName, &'static str); 1], Vec<u8>) {
+async fn image(State(share): State<Share>) -> axum::response::Response {
+    if share.bytes.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     (
         [(header::CONTENT_TYPE, share.mime)],
         share.bytes.as_ref().clone(),
     )
+        .into_response()
 }
-async fn download(
-    State(share): State<Share>,
-) -> ([(header::HeaderName, &'static str); 2], Vec<u8>) {
+async fn download(State(share): State<Share>) -> axum::response::Response {
+    if share.bytes.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     share.ui.log("Download requested. Sharing remains available for save/share actions until stopped or the post-open timeout expires.");
-    let bytes = share.bytes.as_ref().clone();
     (
         [
             (header::CONTENT_TYPE, share.mime),
@@ -180,8 +254,9 @@ async fn download(
                 "attachment; filename=\"snip2phone.png\"",
             ),
         ],
-        bytes,
+        share.bytes.as_ref().clone(),
     )
+        .into_response()
 }
 async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
@@ -196,7 +271,7 @@ enum SessionOutcome {
 }
 async fn wait_for_expiry(ui: &ui::Ui) {
     loop {
-        if ui.state.image_expired() {
+        if ui.state.image_expired() && ui.state.incoming_uploads.available_permits() == 2 {
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -207,9 +282,17 @@ async fn serve(
     network: local_network::LocalNetwork,
     ui: &ui::Ui,
 ) -> SessionOutcome {
-    let listener = match tokio::net::TcpListener::bind((network.address, 8080)).await {
+    #[cfg(windows)]
+    let requested_port = crate::session::current().server_port();
+    #[cfg(not(windows))]
+    let requested_port = 8080;
+    let listener = match tokio::net::TcpListener::bind((network.address, requested_port)).await {
         Ok(listener) => listener,
         Err(error) => {
+            if bytes.is_empty() {
+                ui.status(format!("Could not start phone receiving: {error}"), false);
+                return SessionOutcome::Stopped;
+            }
             return if ui
                 .offer_cloud(format!("Could not start the LAN server: {error}"))
                 .await
@@ -220,12 +303,23 @@ async fn serve(
             };
         }
     };
+    let port = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => {
+            ui.status(
+                format!("Could not inspect the LAN listener: {error}"),
+                false,
+            );
+            return SessionOutcome::Stopped;
+        }
+    };
     #[cfg(windows)]
-    let _http_rule = firewall::FirewallRule::open(network.address, "8080", false, ui.state.clone());
+    let _http_rule =
+        firewall::FirewallRule::open(network.address, &port.to_string(), false, ui.state.clone());
     #[cfg(windows)]
     let mut mdns_rule =
         firewall::FirewallRule::open(network.address, "5353", true, ui.state.clone());
-    let announcement = match discovery::Announcement::start(network.address, 8080).await {
+    let announcement = match discovery::Announcement::start(network.address, port).await {
         Ok(announcement) => Some(announcement),
         Err(error) => {
             ui.state.log(format!(
@@ -236,17 +330,38 @@ async fn serve(
             None
         }
     };
-    let ip_url = format!("http://{}:8080/", network.address);
+    let ip_url = format!("http://{}:{port}/", network.address);
     let url = announcement
         .as_ref()
-        .map(|announcement| announcement.url(8080))
+        .map(|announcement| announcement.url(port))
         .unwrap_or_else(|| ip_url.clone());
-    ui.state.log(format!("LAN image server ready at {url}"));
+    ui.state.log(format!("LAN sharing server ready at {url}"));
     ui.state.log(format!("IP fallback: {ip_url}"));
+    let confirmation = match confirmation_id() {
+        Ok(token) => token,
+        Err(error) => {
+            ui.status(
+                format!("Could not create a secure share session: {error}"),
+                false,
+            );
+            return SessionOutcome::Stopped;
+        }
+    };
+    #[cfg(windows)]
+    let tool_mode = ui
+        .state
+        .tool2phone_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(windows))]
+    let tool_mode = false;
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _active_share = ActiveShare(active.clone());
     let app = share_router(Share {
         bytes,
         mime: "image/png",
-        confirmation: confirmation_id(),
+        confirmation,
+        tool_mode,
+        active,
         network: network.clone(),
         ui: ui.state.clone(),
     });
@@ -274,7 +389,7 @@ async fn serve(
     };
     let names = async {
         if let Some(announcement) = &announcement {
-            announcement.monitor(ui.state.clone(), 8080).await;
+            announcement.monitor(ui.state.clone(), port).await;
         }
         std::future::pending::<()>().await;
     };
@@ -357,6 +472,10 @@ async fn share_image(bytes: Arc<Vec<u8>>, ui: &ui::Ui) {
                 network.label, network.address
             ));
             serve(bytes.clone(), network, ui).await
+        }
+        Err(error) if bytes.is_empty() => {
+            ui.status(format!("Could not start phone receiving: {error}"), false);
+            SessionOutcome::Stopped
         }
         Err(error) => {
             if ui.offer_cloud(error).await {
@@ -457,8 +576,28 @@ async fn main() {
     if updater::handle_helper(&args) {
         return;
     }
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--test-qr-notification") {
+        if let Err(error) = toast::smoke_test() {
+            eprintln!("QR notification test failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("Snip2Phone {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--session-info") {
+        let session = crate::session::current();
+        println!(
+            "{} v{}\nSettings: {}\n{}",
+            session.label,
+            env!("CARGO_PKG_VERSION"),
+            session.data_dir.display(),
+            session.notice
+        );
         return;
     }
     let input = args
@@ -466,8 +605,12 @@ async fn main() {
         .find(|w| w[0] == "--image")
         .map(|w| PathBuf::from(&w[1]));
     if args.iter().any(|a| a == "--help" || a == "-h") {
+        #[cfg(windows)]
+        let default_hotkey = hotkey::Hotkey::default().label();
+        #[cfg(not(windows))]
+        let default_hotkey = "Ctrl+Alt+Print Screen";
         println!(
-            "Snip2Phone\nUsage: snip2phone [--image path] [--show] [--background]\nDefault hotkey: Ctrl+Alt+Print Screen. Uses the capture mode selected in the window.\nStarts in the Windows notification area. Use --show to open the window. Shares over your existing local network. Choose the cloud-folder option explicitly if LAN access fails. Use --image to share a saved PNG/JPEG."
+            "Snip2Phone\nUsage: snip2phone [--image path] [--show] [--background]\nDefault hotkey: {default_hotkey}. Uses the capture mode selected in the window.\nStarts in the Windows notification area. Use --show to open the window. Shares over your existing local network. Choose the cloud-folder option explicitly if LAN access fails. Use --image to share a saved PNG/JPEG. Local sessions use separate settings and endpoints. --enable-session-hotkey explicitly enables their global shortcut. --session-info prints the session ownership without opening the app. On Windows, --enable-tool2phone permits a local session to use the opt-in Snipping Tool integration."
         );
         return;
     }
@@ -480,8 +623,13 @@ async fn main() {
         return;
     }
     let (hotkey_tx, hotkey_rx) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    let background_default = crate::session::current().kind != crate::session::Kind::Development;
+    #[cfg(not(windows))]
+    let background_default = true;
     let start_hidden = !args.iter().any(|arg| arg == "--show")
-        && (input.is_none() || args.iter().any(|arg| arg == "--background"));
+        && ((input.is_none() && background_default)
+            || args.iter().any(|arg| arg == "--background"));
     let ui = ui::Ui::new(hotkey_tx.clone(), start_hidden);
     ui.state.log(
         "Snip2Phone ready. Activity stays in memory; Image contents and cloud links are excluded.",
@@ -499,7 +647,15 @@ async fn run(
     hotkey_rx: std::sync::mpsc::Receiver<()>,
     ui: &ui::Ui,
 ) {
+    #[cfg(windows)]
+    let enable_hotkey = crate::session::current().hotkey_enabled;
+    #[cfg(not(windows))]
+    let enable_hotkey = true;
+    #[cfg(windows)]
     if input.is_none() {
+        tool2phone::start(ui.state.clone(), hotkey_tx.clone());
+    }
+    if input.is_none() && enable_hotkey {
         let state = ui.state.clone();
         thread::spawn(move || {
             #[cfg(windows)]
@@ -526,55 +682,90 @@ async fn run(
             match hotkey_rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(()) => {
                     ui.reset_stop();
-                    let (mode, all_screens, position) = {
-                        let mut view = ui.state.view.lock().unwrap();
-                        (
-                            view.capture_mode,
-                            view.all_screens,
-                            view.capture_position
-                                .take()
-                                .or_else(screen_capture::cursor_position),
-                        )
-                    };
-                    let instruction = match mode {
-                        ui::CaptureMode::Screen => {
-                            if all_screens {
-                                "Capturing all screens…"
-                            } else {
-                                "Capturing the monitor under the mouse…"
+                    if ui
+                        .state
+                        .receive_requested
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        Vec::new()
+                    } else {
+                        #[cfg(windows)]
+                        let clipboard = ui.state.tool2phone_image.lock().unwrap().take();
+                        #[cfg(not(windows))]
+                        let clipboard: Option<Vec<u8>> = None;
+                        if let Some(bytes) = clipboard {
+                            #[cfg(windows)]
+                            {
+                                let mut view = ui.state.view.lock().unwrap();
+                                view.tool2phone_active = true;
+                                // Toast lifetime starts when the QR is ready, not
+                                // while encoding or discovering the network.
+                                view.tool2phone_popup_until = None;
                             }
-                        }
-                        ui::CaptureMode::Rectangle => {
-                            "Drag a rectangle on the screen. Esc cancels."
-                        }
-                        ui::CaptureMode::Window => "Click the window to capture. Esc cancels.",
-                    };
-                    ui.status(instruction, true);
-                    if let Err(error) = ui.prepare_capture().await {
-                        ui.restore_after_capture();
-                        ui.status(error, false);
-                        continue;
-                    }
-                    let captured = capture_selected(mode, ui.state.clone(), position, all_screens);
-                    ui.restore_after_capture();
-                    // Ignore capture presses queued while the selector was open.
-                    while hotkey_rx.try_recv().is_ok() {}
-                    match captured {
-                        Ok(Some(b)) => b,
-                        Ok(None) => {
-                            ui.status("Capture cancelled. Choose a mode and try again.", false);
-                            continue;
-                        }
-                        Err(e) => {
-                            ui.status(e.clone(), false);
-                            eprintln!("{e}");
-                            continue;
+                            bytes
+                        } else {
+                            let (mode, all_screens, position) = {
+                                let mut view = ui.state.view.lock().unwrap();
+                                (
+                                    view.capture_mode,
+                                    view.all_screens,
+                                    view.capture_position
+                                        .take()
+                                        .or_else(screen_capture::cursor_position),
+                                )
+                            };
+                            let instruction = match mode {
+                                ui::CaptureMode::Screen => {
+                                    if all_screens {
+                                        "Capturing all screens…"
+                                    } else {
+                                        "Capturing the monitor under the mouse…"
+                                    }
+                                }
+                                ui::CaptureMode::Rectangle => {
+                                    "Drag a rectangle on the screen. Esc cancels."
+                                }
+                                ui::CaptureMode::Window => {
+                                    "Click the window to capture. Esc cancels."
+                                }
+                            };
+                            ui.status(instruction, true);
+                            if let Err(error) = ui.prepare_capture().await {
+                                ui.restore_after_capture();
+                                ui.status(error, false);
+                                continue;
+                            }
+                            let captured =
+                                capture_selected(mode, ui.state.clone(), position, all_screens);
+                            ui.restore_after_capture();
+                            // Ignore capture presses queued while the selector was open.
+                            while hotkey_rx.try_recv().is_ok() {}
+                            match captured {
+                                Ok(Some(b)) => b,
+                                Ok(None) => {
+                                    ui.status(
+                                        "Capture cancelled. Choose a mode and try again.",
+                                        false,
+                                    );
+                                    continue;
+                                }
+                                Err(e) => {
+                                    ui.status(e.clone(), false);
+                                    eprintln!("{e}");
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
                 Err(_) => continue,
             }
         };
+        let receiving_only = ui.state.view.lock().unwrap().receiving_only;
+        if bytes.is_empty() && receiving_only {
+            share_image(Arc::new(bytes), ui).await;
+            continue;
+        }
         ui.state.log(format!(
             "Image received ({} bytes). Encoding PNG…",
             bytes.len()
@@ -594,6 +785,12 @@ async fn run(
             return;
         }
         share_image(Arc::new(png.into_inner()), ui).await;
+        #[cfg(windows)]
+        {
+            let mut view = ui.state.view.lock().unwrap();
+            view.tool2phone_active = false;
+            view.tool2phone_popup_until = None;
+        }
         if input.is_some() {
             break;
         }
@@ -610,6 +807,8 @@ mod tests {
         let share = Share {
             bytes: Arc::new(vec![137, 80, 78, 71]),
             mime: "image/png",
+            tool_mode: false,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             confirmation: "test-session".into(),
             network: local_network::LocalNetwork {
                 address: "192.168.4.20".parse().unwrap(),
@@ -675,8 +874,10 @@ mod tests {
         let state = ui::State::new();
         state.view.lock().unwrap().qr = Some(qrcode::QrCode::new(b"http://image.local/").unwrap());
         let share = Share {
-            bytes: Arc::new(Vec::new()),
+            bytes: Arc::new(vec![137, 80, 78, 71]),
             mime: "image/png",
+            tool_mode: false,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             confirmation: "test-session".into(),
             ui: state.clone(),
             network: local_network::LocalNetwork {
@@ -726,6 +927,8 @@ mod tests {
         let share = Share {
             bytes: Arc::new(Vec::new()),
             mime: "image/png",
+            tool_mode: false,
+            active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             confirmation: "test-session".into(),
             network: local_network::LocalNetwork {
                 address: "192.168.4.20".parse().unwrap(),

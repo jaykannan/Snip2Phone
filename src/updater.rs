@@ -141,10 +141,18 @@ impl View {
 }
 
 fn root() -> Result<PathBuf, String> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|path| PathBuf::from(path).join("Snip2Phone/updates"))
-        .ok_or_else(|| "LOCALAPPDATA is unavailable".into())
+    // MSI helpers run from a temporary copy, but must use the installed release's cache.
+    let installed_cache = crate::session::release_data_dir()?.join("updates");
+    if std::env::args().nth(1).as_deref() == Some("--apply-msi-update")
+        && std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| is_helper(&exe, &installed_cache))
+    {
+        return Ok(installed_cache);
+    }
+    Ok(crate::session::current().data_dir.join("updates"))
 }
+
 fn store<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid update settings path")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;

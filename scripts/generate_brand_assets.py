@@ -1,22 +1,31 @@
 """Regenerate Snip2Phone SVG/PNG/ICO artwork. Requires Pillow (pip install pillow)."""
 from pathlib import Path
+import sys
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
 ASSETS.mkdir(exist_ok=True)
+TOOL_MODE = "--tool2phone" in sys.argv
+PALETTE = {
+    "#101b24": "#352113", "#344b55": "#90602e", "#16262f": "#4a2e18",
+    "#a4efd1": "#ffc56d", "#28434b": "#765330", "#709e9d": "#c48b50",
+} if TOOL_MODE else {}
 SCALE = 4
 image = Image.new("RGBA", (512*SCALE, 512*SCALE))
 draw = ImageDraw.Draw(image)
 svg = []
 
 def box(rect, radius, fill, outline=None, width=1):
+    fill = PALETTE.get(fill, fill)
+    outline = PALETTE.get(outline, outline)
     coords = tuple(n*SCALE for n in rect)
     draw.rounded_rectangle(coords, radius=radius*SCALE, fill=fill, outline=outline, width=width*SCALE)
     x,y,r,b = rect
     svg.append(f'<rect x="{x}" y="{y}" width="{r-x}" height="{b-y}" rx="{radius}" fill="{fill}"' + (f' stroke="{outline}" stroke-width="{width}"' if outline else '') + '/>')
 
 def line(points, fill, width):
+    fill = PALETTE.get(fill, fill)
     draw.line([(x*SCALE,y*SCALE) for x,y in points], fill=fill, width=width*SCALE, joint="curve")
     for x,y in (points[0],points[-1]):
         d=width*SCALE/2
@@ -40,6 +49,11 @@ line([(334,218),(370,254),(334,290)],"#101b24",36)
 line([(204,254),(366,254)],"#a4efd1",18)
 line([(334,218),(370,254),(334,290)],"#a4efd1",18)
 body = ''.join(svg)
+if TOOL_MODE:
+    (ASSETS/'tool2phone.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Tool2Phone mode: Windows snips to your phone">'+body+'</svg>\n', encoding='utf-8')
+    image.resize((512,512), Image.Resampling.LANCZOS).save(ASSETS/'tool2phone.ico', sizes=[(16,16),(20,20),(24,24),(32,32),(40,40),(48,48),(64,64),(128,128),(256,256)])
+    print('Created amber Tool2Phone SVG and nine-size tray ICO.')
+    raise SystemExit(0)
 (ASSETS/'snip2phone.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Snip2Phone: capture an image and send it to your phone">'+body+'</svg>\n')
 icon = image.resize((512,512), Image.Resampling.LANCZOS)
 icon.save(ASSETS/'snip2phone.png')

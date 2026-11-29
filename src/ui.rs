@@ -37,6 +37,21 @@ pub(crate) struct View {
     pub pending_hotkey: Option<crate::hotkey::Hotkey>,
     #[cfg(windows)]
     pub hotkey_message: String,
+    #[cfg(windows)]
+    pub tool2phone_active: bool,
+    #[cfg(windows)]
+    pub tool2phone_message: String,
+    #[cfg(windows)]
+    pub notification_message: String,
+    #[cfg(windows)]
+    pub tool2phone_shortcut_at: Option<Instant>,
+    #[cfg(windows)]
+    pub tool2phone_shortcut_count: u64,
+    #[cfg(windows)]
+    pub tool2phone_popup_until: Option<Instant>,
+    pub receiving_only: bool,
+    pub incoming_message: String,
+    pub last_received: Option<std::path::PathBuf>,
     pub capture_mode: CaptureMode,
     pub all_screens: bool,
     pub capture_position: Option<(i32, i32)>,
@@ -72,11 +87,23 @@ pub(crate) struct State {
     pub tray_available: AtomicBool,
     #[cfg(windows)]
     pub show_window: AtomicBool,
+    #[cfg(windows)]
+    pub tool2phone_image: Mutex<Option<Vec<u8>>>,
+    #[cfg(windows)]
+    pub tool2phone_enabled: AtomicBool,
+    #[cfg(windows)]
+    pub tool2phone_listening: AtomicBool,
+    #[cfg(windows)]
+    pub tool2phone_waiting: AtomicBool,
+    #[cfg(windows)]
+    pub tool2phone_generation: Arc<std::sync::atomic::AtomicU64>,
     pub view: Mutex<View>,
     started: Instant,
     pub stop: AtomicBool,
     pub closed: AtomicBool,
     pub cloud_requested: AtomicBool,
+    pub receive_requested: AtomicBool,
+    pub incoming_uploads: Arc<tokio::sync::Semaphore>,
     pub saved_copies: crate::cloud::SavedCopies,
 }
 impl State {
@@ -96,11 +123,25 @@ impl State {
             Err(error) => (crate::hotkey::Hotkey::default(), Some(error)),
         };
         #[cfg(windows)]
-        let ready_message = format!("Ready. Press {} or Capture.", hotkey.label());
+        let ready_message = if crate::session::current().hotkey_enabled {
+            format!("Ready. Press {} or Capture.", hotkey.label())
+        } else {
+            "Ready. Use Capture in this isolated session.".into()
+        };
         #[cfg(not(windows))]
         let ready_message = "Ready. Press Ctrl+Alt+Print Screen or Capture.".into();
         let state = Arc::new(Self {
             started: Instant::now(),
+            #[cfg(windows)]
+            tool2phone_image: Mutex::new(None),
+            #[cfg(windows)]
+            tool2phone_enabled: AtomicBool::new(cloud_settings.tool2phone_enabled),
+            #[cfg(windows)]
+            tool2phone_listening: AtomicBool::new(false),
+            #[cfg(windows)]
+            tool2phone_waiting: AtomicBool::new(false),
+            #[cfg(windows)]
+            tool2phone_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(windows)]
             update_check: AtomicBool::new(false),
             #[cfg(windows)]
@@ -130,7 +171,26 @@ impl State {
                 #[cfg(windows)]
                 pending_hotkey: None,
                 #[cfg(windows)]
-                hotkey_message: String::new(),
+                hotkey_message: if crate::session::current().hotkey_enabled {
+                    String::new()
+                } else {
+                    "Global shortcut is off here. Use Capture, or restart with --enable-session-hotkey to opt in.".into()
+                },
+                #[cfg(windows)]
+                tool2phone_active: false,
+                #[cfg(windows)]
+                tool2phone_message: String::new(),
+                #[cfg(windows)]
+                notification_message: String::new(),
+                #[cfg(windows)]
+                tool2phone_shortcut_at: None,
+                #[cfg(windows)]
+                tool2phone_shortcut_count: 0,
+                #[cfg(windows)]
+                tool2phone_popup_until: None,
+                receiving_only: false,
+                incoming_message: String::new(),
+                last_received: None,
                 capture_mode: CaptureMode::Screen,
                 all_screens: false,
                 capture_position: None,
@@ -158,8 +218,12 @@ impl State {
             stop: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             cloud_requested: AtomicBool::new(false),
+            receive_requested: AtomicBool::new(false),
+            incoming_uploads: Arc::new(tokio::sync::Semaphore::new(2)),
             saved_copies: crate::cloud::SavedCopies::default(),
         });
+        #[cfg(windows)]
+        state.log(&crate::session::current().notice);
         #[cfg(windows)]
         if let Some(error) = settings_error {
             state.log(format!(
@@ -316,7 +380,7 @@ impl State {
             }
         }
     }
-    pub fn request_capture(&self, sender: &Sender<()>, position: Option<(i32, i32)>) {
+    pub fn request_receive(&self, sender: &Sender<()>) {
         let mut view = self.view.lock().unwrap();
         if view.busy || view.finished {
             return;
@@ -325,9 +389,78 @@ impl State {
         if view.recording_hotkey {
             return;
         }
+        self.receive_requested.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            view.tool2phone_active = false;
+            view.tool2phone_popup_until = None;
+        }
+        view.receiving_only = true;
+        view.busy = true;
+        if sender.send(()).is_err() {
+            self.receive_requested.store(false, Ordering::Relaxed);
+            view.receiving_only = false;
+            view.busy = false;
+        }
+    }
+    pub fn request_capture(&self, sender: &Sender<()>, position: Option<(i32, i32)>) {
+        let mut view = self.view.lock().unwrap();
+        if view.busy || view.finished {
+            return;
+        }
+        #[cfg(windows)]
+        if view.recording_hotkey || view.cloud_settings.tool2phone_enabled {
+            return;
+        }
         view.capture_position = position;
         if sender.send(()).is_ok() {
             view.busy = true;
+        }
+    }
+    #[cfg(windows)]
+    fn change_tool2phone_mode(&self, enabled: bool) -> Option<crate::cloud::Settings> {
+        let mut view = self.view.lock().unwrap();
+        if view.busy
+            || view.finished
+            || view.recording_hotkey
+            || view.cloud_settings.tool2phone_enabled == enabled
+        {
+            return None;
+        }
+        self.tool2phone_generation.fetch_add(1, Ordering::Relaxed);
+        self.tool2phone_waiting.store(false, Ordering::Relaxed);
+        self.tool2phone_enabled.store(enabled, Ordering::Relaxed);
+        view.cloud_settings.tool2phone_enabled = enabled;
+        view.tool2phone_popup_until = None;
+        view.tool2phone_shortcut_at = None;
+        view.tool2phone_shortcut_count = 0;
+        view.status = if enabled {
+            "Press Win+Shift+S, finish your snip, then scan the QR code.".into()
+        } else {
+            format!("Ready. Press {} or Capture.", view.hotkey.label())
+        };
+        Some(view.cloud_settings.clone())
+    }
+    #[cfg(windows)]
+    pub fn select_tool2phone_mode(&self, enabled: bool) {
+        if let Some(settings) = self.change_tool2phone_mode(enabled) {
+            if let Err(error) = settings.save() {
+                self.view.lock().unwrap().cloud_message =
+                    format!("Mode active for this session; could not save: {error}");
+            }
+            self.log(if enabled {
+                "Tool2Phone mode selected. Waiting for Windows Snipping Tool."
+            } else {
+                "Snip2Phone mode selected. Native capture is available."
+            });
+        }
+    }
+    #[cfg(windows)]
+    pub fn show_qr_notification(&self) {
+        let mut view = self.view.lock().unwrap();
+        if view.qr.is_some() {
+            view.tool2phone_popup_until = Some(Instant::now() + crate::tool2phone::POPUP_TIME);
+            view.notification_message = "Preparing Windows QR notification…".into();
         }
     }
 }
@@ -335,12 +468,16 @@ pub(crate) struct Ui {
     pub state: Arc<State>,
     #[cfg(windows)]
     window: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    notifications: Option<std::thread::JoinHandle<()>>,
 }
 impl Ui {
     pub fn new(capture: Sender<()>, start_hidden: bool) -> Self {
         let state = State::new();
         #[cfg(windows)]
         crate::updater::start(state.clone());
+        #[cfg(windows)]
+        let notifications = Some(crate::toast::start(state.clone()));
         let cleanup_state = state.clone();
         std::thread::spawn(move || {
             while !cleanup_state.closed.load(Ordering::Relaxed) {
@@ -364,6 +501,8 @@ impl Ui {
             state,
             #[cfg(windows)]
             window,
+            #[cfg(windows)]
+            notifications,
         }
     }
     pub fn status(&self, message: impl Into<String>, busy: bool) {
@@ -372,6 +511,7 @@ impl Ui {
         let mut view = self.state.view.lock().unwrap();
         view.status = message;
         view.busy = busy;
+        view.receiving_only &= busy;
         view.qr = None;
         view.ip_qr = None;
         view.can_use_cloud = false;
@@ -382,23 +522,29 @@ impl Ui {
         view.ip_url.clear();
         view.network.clear();
         view.url.clear();
+        #[cfg(windows)]
+        view.notification_message.clear();
     }
     pub fn ready(&self, network: &str, url: String, ip_url: String) -> Result<(), String> {
         let qr = QrCode::new(url.as_bytes()).map_err(|error| error.to_string())?;
         let ip_qr = QrCode::new(ip_url.as_bytes()).map_err(|error| error.to_string())?;
         let mut view = self.state.view.lock().unwrap();
-        view.status =
-            "Keep your phone on the same local network and scan to open your image.".into();
+        view.status = if view.receiving_only { "Scan to send images, videos or text from your phone to this computer." } else { "Keep your phone on the same local network and scan to open your image or send something back." }.into();
         view.network = network.into();
         view.ip_qr = Some(ip_qr);
         view.ip_url = ip_url;
         view.use_ip_address = false;
         view.cloud_active = false;
-        view.can_use_cloud = true;
+        view.can_use_cloud = !view.receiving_only;
         view.client_connected = false;
         view.image_opened_at = None;
         view.url = url;
         view.qr = Some(qr);
+        #[cfg(windows)]
+        if !view.receiving_only {
+            view.tool2phone_popup_until = Some(Instant::now() + crate::tool2phone::POPUP_TIME);
+            view.notification_message = "QR ready. Windows notification queued…".into();
+        }
         Ok(())
     }
     pub fn closed(&self) -> bool {
@@ -470,6 +616,11 @@ impl Ui {
         if let Some(window) = self.window.take() {
             let _ = window.join();
         }
+        self.state.closed.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(notifications) = self.notifications.take() {
+            let _ = notifications.join();
+        }
         #[cfg(not(windows))]
         let _ = &mut self;
         self.state.closed.store(true, Ordering::Relaxed);
@@ -482,6 +633,39 @@ mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn qr_readiness_starts_a_fresh_toast_lifetime_for_either_capture_mode() {
+        for tool_mode in [false, true] {
+            let state = State::new();
+            {
+                let mut view = state.view.lock().unwrap();
+                view.cloud_settings.tool2phone_enabled = tool_mode;
+                view.tool2phone_active = tool_mode;
+                view.tool2phone_popup_until = None; // prior encoding/network delay
+            }
+            let ui = Ui {
+                state: state.clone(),
+                window: None,
+                notifications: None,
+            };
+            let before = Instant::now();
+            ui.ready(
+                "Test",
+                "http://test.local:8080/".into(),
+                "http://192.168.1.2:8080/".into(),
+            )
+            .unwrap();
+            assert!(
+                state.view.lock().unwrap().tool2phone_popup_until.unwrap()
+                    >= before + crate::tool2phone::POPUP_TIME
+            );
+            state.view.lock().unwrap().tool2phone_popup_until =
+                Some(before - std::time::Duration::from_secs(1));
+            state.show_qr_notification();
+            assert!(state.view.lock().unwrap().tool2phone_popup_until.unwrap() > before);
+        }
+    }
     #[test]
     fn lan_timeout_waits_for_open_confirmation_and_repeated_opens_do_not_reset_it() {
         let state = State::new();
@@ -538,6 +722,10 @@ mod tests {
     #[test]
     fn capture_request_keeps_the_original_mouse_position_while_busy() {
         let state = State::new();
+        #[cfg(windows)]
+        {
+            state.view.lock().unwrap().cloud_settings.tool2phone_enabled = false;
+        }
         assert!(!state.view.lock().unwrap().all_screens);
         let (sender, receiver) = std::sync::mpsc::channel();
         state.request_capture(&sender, Some((-1200, 600)));
@@ -547,5 +735,50 @@ mod tests {
         assert!(view.busy);
         assert!(receiver.try_recv().is_ok());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tool_mode_cancels_pending_work_blocks_native_capture_and_preserves_capture_preferences() {
+        let state = State::new();
+        {
+            let mut view = state.view.lock().unwrap();
+            view.cloud_settings.tool2phone_enabled = false;
+            view.capture_mode = CaptureMode::Window;
+            view.all_screens = true;
+        }
+        let generation = state.tool2phone_generation.load(Ordering::Relaxed);
+        state.tool2phone_waiting.store(true, Ordering::Relaxed);
+        assert!(
+            state
+                .change_tool2phone_mode(true)
+                .unwrap()
+                .tool2phone_enabled
+        );
+        assert!(state.tool2phone_enabled.load(Ordering::Relaxed));
+        assert!(!state.tool2phone_waiting.load(Ordering::Relaxed));
+        assert_ne!(
+            state.tool2phone_generation.load(Ordering::Relaxed),
+            generation
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.request_capture(&sender, Some((1, 2)));
+        assert!(receiver.try_recv().is_err());
+        state.view.lock().unwrap().busy = true;
+        assert!(state.change_tool2phone_mode(false).is_none());
+        assert!(state.tool2phone_enabled.load(Ordering::Relaxed));
+        state.view.lock().unwrap().busy = false;
+        assert!(
+            !state
+                .change_tool2phone_mode(false)
+                .unwrap()
+                .tool2phone_enabled
+        );
+        {
+            let view = state.view.lock().unwrap();
+            assert!(view.capture_mode == CaptureMode::Window && view.all_screens);
+        }
+        state.request_capture(&sender, Some((1, 2)));
+        assert!(receiver.try_recv().is_ok());
     }
 }

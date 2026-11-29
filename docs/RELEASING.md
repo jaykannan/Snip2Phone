@@ -38,7 +38,7 @@ A verified completed update applies on explicit Quit. Closing the window just hi
 
 Downloads accept only the exact versioned HTTPS release path for this repository, follow HTTPS-only redirects, enforce size limits and verify SHA-256 against GitHub metadata. Staged payloads are checked again before use. Versions must be stable and newer. A malformed manifest, wrong cache path, truncated file, hash mismatch or unsupported architecture cannot replace the app. Capture data and sharing links are not sent to GitHub.
 
-Update preference, verified staging metadata and failure/installer logs live in `%LOCALAPPDATA%\Snip2Phone\updates`. A failed replacement retains the original portable EXE; Windows Installer handles MSI rollback. Errors are shown in the Updates panel on the next launch. Public GitHub API rate limits, offline access or missing assets defer updating without blocking normal sharing.
+For installed releases, update preference, verified staging metadata and failure/installer logs live in `%LOCALAPPDATA%\Snip2Phone\updates`. Portable copies use the `updates` directory inside their per-EXE `Portable/<path-hash>` profile, and debug settings are isolated under `Development/<path-hash>`. Local copies do not load the installed release’s staged update or change its startup entry. A failed replacement retains the original portable EXE; Windows Installer handles MSI rollback. Errors are shown in the Updates panel on the next launch. Public GitHub API rate limits, offline access or missing assets defer updating without blocking normal sharing.
 
 ## Verification and signing
 
