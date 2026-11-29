@@ -9,16 +9,22 @@ pub(crate) struct Announcement {
     daemon: ServiceDaemon,
     events: mdns_sd::Receiver<DaemonEvent>,
     pub hostname: String,
+    original_hostname: String,
 }
 
 impl Announcement {
     pub async fn start(address: Ipv4Addr, port: u16) -> Result<Self, String> {
         let daemon = ServiceDaemon::new().map_err(|error| error.to_string())?;
         let events = daemon.monitor().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let hostname = crate::session::current().hostname.clone();
+        #[cfg(not(windows))]
+        let hostname = "snip2phone.local.".to_string();
         let mut announcement = Self {
             daemon,
             events,
-            hostname: "snip2phone.local.".into(),
+            original_hostname: hostname.clone(),
+            hostname,
         };
         announcement
             .daemon
@@ -34,7 +40,7 @@ impl Announcement {
             .map_err(|error| error.to_string())?;
         let mut info = ServiceInfo::new(
             "_http._tcp.local.",
-            "Snip2Phone",
+            announcement.hostname.trim_end_matches(".local."),
             &announcement.hostname,
             IpAddr::V4(address),
             port,
@@ -57,7 +63,9 @@ impl Announcement {
                     DaemonEvent::Announce(_, _) => {
                         return Ok::<(), String>(());
                     }
-                    DaemonEvent::NameChange(change) if change.original == "snip2phone.local." => {
+                    DaemonEvent::NameChange(change)
+                        if change.original == announcement.original_hostname =>
+                    {
                         announcement.hostname = change.new_name
                     }
                     DaemonEvent::Error(error) => return Err(error.to_string()),
@@ -78,7 +86,7 @@ impl Announcement {
     pub async fn monitor(&self, state: Arc<crate::ui::State>, port: u16) {
         while let Ok(event) = self.events.recv_async().await {
             match event {
-                DaemonEvent::NameChange(change) if change.original == "snip2phone.local." => {
+                DaemonEvent::NameChange(change) if change.original == self.original_hostname => {
                     let url = format!("http://{}:{port}/", change.new_name.trim_end_matches('.'));
                     let mut view = state.view.lock().unwrap();
                     if !view.cloud_active {

@@ -1,6 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/windows.rc");
     println!("cargo:rerun-if-changed=assets/snip2phone.ico");
+    println!("cargo:rerun-if-changed=assets/tool2phone.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let version = std::env::var("CARGO_PKG_VERSION").unwrap();
         let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap();

@@ -407,6 +407,29 @@ fn choose_folder(state: Arc<State>, start_share: bool, cx: &mut App) {
     })
     .detach();
 }
+fn choose_receive_folder(state: Arc<State>, tool_mode: bool, cx: &mut App) {
+    let response = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose where phone uploads and text notes are saved".into()),
+    });
+    cx.spawn(async move |_| {
+        if let Ok(Ok(Some(paths))) = response.await
+            && let Some(path) = paths.into_iter().next()
+            && !state.closed.load(Ordering::Relaxed)
+        {
+            state.update_cloud_settings(|settings| {
+                if tool_mode {
+                    settings.receive_tool_folder = Some(path);
+                } else {
+                    settings.receive_snip_folder = Some(path);
+                }
+            });
+        }
+    })
+    .detach();
+}
 fn checkbox(
     id: &'static str,
     label: &'static str,
@@ -443,6 +466,252 @@ fn checkbox(
     .border_0()
 }
 impl ShareWindow {
+    fn receive_settings(&self, view: &View) -> impl IntoElement {
+        let mut panel = div().flex_none().flex().flex_col().gap_2().p_3().rounded_lg()
+            .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Phone → computer"))
+            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Images, videos and text notes arrive here. Received files are kept; screenshot cleanup does not delete them."));
+        for (tool, name, change_id, reset_id) in [
+            (
+                false,
+                "Snip2Phone · default: Downloads",
+                "receive-snip-folder",
+                "receive-snip-default",
+            ),
+            (
+                true,
+                "Tool2Phone · default: Screenshots",
+                "receive-tool-folder",
+                "receive-tool-default",
+            ),
+        ] {
+            let state = self.state.clone();
+            let reset = self.state.clone();
+            let custom = if tool {
+                view.cloud_settings.receive_tool_folder.is_some()
+            } else {
+                view.cloud_settings.receive_snip_folder.is_some()
+            };
+            let folder = crate::receive::destination(&view.cloud_settings, tool)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|error| error);
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mt_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(folder),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(change_id, "Change folder", true, false, move |_, cx| {
+                                    choose_receive_folder(state.clone(), tool, cx)
+                                })
+                                .h(px(28.))
+                                .text_size(px(11.)),
+                            )
+                            .child(
+                                button(reset_id, "Use default", custom, false, move |_, cx| {
+                                    reset.update_cloud_settings(|settings| {
+                                        if tool {
+                                            settings.receive_tool_folder = None;
+                                        } else {
+                                            settings.receive_snip_folder = None;
+                                        }
+                                    });
+                                    cx.refresh_windows();
+                                })
+                                .h(px(28.))
+                                .text_size(px(11.)),
+                            ),
+                    ),
+            );
+        }
+        if !view.incoming_message.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MINT))
+                    .child(view.incoming_message.clone()),
+            );
+        }
+        if let Some(path) = &view.last_received {
+            let path = path.clone();
+            panel = panel.child(
+                button(
+                    "show-received-file",
+                    "Show last received file",
+                    true,
+                    false,
+                    move |_, cx| cx.reveal_path(&path),
+                )
+                .h(px(30.)),
+            );
+        }
+        panel
+    }
+    fn app_mode_selector(&self, view: &View) -> impl IntoElement {
+        let mut modes = div()
+            .flex_none()
+            .flex()
+            .gap_2()
+            .p_1()
+            .rounded_lg()
+            .bg(rgb(0x0e1318));
+        for (id, title, subtitle, tool_mode) in [
+            (
+                "mode-snip2phone",
+                "Snip2Phone",
+                "Capture with this app",
+                false,
+            ),
+            (
+                "mode-tool2phone",
+                "Tool2Phone",
+                "Use Windows Snipping Tool",
+                true,
+            ),
+        ] {
+            let state = self.state.clone();
+            let selected = view.cloud_settings.tool2phone_enabled == tool_mode;
+            modes = modes.child(
+                button(
+                    id,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .items_start()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(title),
+                        )
+                        .child(div().text_size(px(10.)).child(subtitle)),
+                    !view.busy && !view.finished && !view.recording_hotkey,
+                    selected,
+                    move |_, cx| {
+                        state.select_tool2phone_mode(tool_mode);
+                        cx.refresh_windows();
+                    },
+                )
+                .flex_1()
+                .h(px(54.))
+                .px_3(),
+            );
+        }
+        modes
+    }
+
+    fn tool2phone_instructions(
+        &self,
+        waiting: bool,
+        listening: bool,
+        view: &View,
+    ) -> impl IntoElement {
+        let shortcut_age = view.tool2phone_shortcut_at.map(|at| at.elapsed().as_secs());
+        let received = shortcut_age.is_some();
+        let highlighted = waiting || shortcut_age.is_some_and(|seconds| seconds < 5);
+        let shortcut_indicator = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(if highlighted { 0x253e38 } else { BACKGROUND }))
+            .border_1()
+            .border_color(rgb(if highlighted { MINT } else { BORDER }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(10.))
+                    .rounded_full()
+                    .bg(rgb(if received { MINT } else { MUTED })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(if received { MINT } else { TEXT }))
+                            .child(if received {
+                                "✓ Win+Shift+S received"
+                            } else {
+                                "Waiting for Win+Shift+S"
+                            }),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                        match shortcut_age {
+                            Some(seconds) if waiting => format!(
+                                "Press #{} · waiting for clipboard image · {}s left",
+                                view.tool2phone_shortcut_count,
+                                30u64.saturating_sub(seconds)
+                            ),
+                            Some(seconds) => format!(
+                                "Press #{} · last detected {seconds}s ago",
+                                view.tool2phone_shortcut_count
+                            ),
+                            None => "No shortcut detected in this mode yet".to_string(),
+                        },
+                    )),
+            );
+        let mut steps = div().flex().gap_2().w_full();
+        for (label, highlighted) in [
+            ("1 · Snip", waiting || (!view.busy && view.qr.is_none())),
+            ("2 · Clipboard", view.busy && view.qr.is_none()),
+            ("3 · Scan", view.qr.is_some()),
+        ] {
+            steps = steps.child(
+                div()
+                    .flex_1()
+                    .p_2()
+                    .rounded_lg()
+                    .bg(rgb(if highlighted { 0x253e38 } else { PANEL }))
+                    .text_color(rgb(if highlighted { MINT } else { MUTED }))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_center()
+                    .child(label),
+            );
+        }
+        div().flex_none().flex().flex_col().gap_3().p_3().rounded_lg().bg(rgb(PANEL))
+            .border_1().border_color(rgb(BORDER))
+            .child(div().flex().items_center().justify_between()
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("WINDOWS SNIPPING TOOL"))
+                .child(div().text_size(px(11.)).text_color(rgb(if listening { MINT } else { MUTED }))
+                    .child(if waiting { "Waiting for image…" } else if listening { "Listening" } else { "Unavailable" })))
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MINT)).child("Win + Shift + S"))
+            .child(shortcut_indicator)
+            .child(steps)
+            .child(div().text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child((if !crate::tool2phone::allowed() {
+                "This isolated session leaves Windows snips to the installed app. Restart with --enable-tool2phone for an explicit local test."
+            } else if !listening { view.tool2phone_message.as_str() }
+            else if waiting { "Finish your selection within 30 seconds. Escape cancels; a new clipboard image is required." }
+            else { "Snip normally in Windows. A new clipboard image within 30 seconds sends a QR toast to Windows. It expires after 45 seconds; your share stays in the tray. Windows notification settings control banner display." }).to_string()))
+            .when(listening && !view.tool2phone_message.is_empty(), |panel| panel.child(
+                div().text_size(px(11.)).line_height(px(16.)).text_color(rgb(MINT)).child(view.tool2phone_message.clone())
+            ))
+    }
+
     fn cloud_settings(&self, view: &View) -> impl IntoElement {
         let state = self.state.clone();
         let mut panel = div().flex_none().flex().flex_col().gap_2().p_3()
@@ -617,13 +886,26 @@ impl ShareWindow {
     }
 }
 impl Render for ShareWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.state.view.lock().unwrap();
         if self.log_revision != view.log_revision {
             self.activity.scroll_to_bottom();
             self.log_revision = view.log_revision;
         }
         let active = view.qr.is_some();
+        let tool_mode = view.cloud_settings.tool2phone_enabled;
+        let waiting_for_snip = self.state.tool2phone_waiting.load(Ordering::Relaxed);
+        let listening = self.state.tool2phone_listening.load(Ordering::Relaxed);
+        let app_title = if tool_mode {
+            match crate::session::current().kind {
+                crate::session::Kind::Development => "Tool2Phone · Dev",
+                crate::session::Kind::Portable => "Tool2Phone · Portable",
+                crate::session::Kind::Installed => "Tool2Phone",
+            }
+        } else {
+            crate::session::current().label
+        };
+        window.set_window_title(app_title);
         let can_capture = !view.busy && !view.finished && !view.recording_hotkey;
         let phase = if view.recording_hotkey {
             "Recording"
@@ -636,9 +918,37 @@ impl Render for ShareWindow {
         } else if view.busy {
             "Working"
         } else {
-            "Ready"
+            if tool_mode {
+                if waiting_for_snip {
+                    "Snipping"
+                } else if listening {
+                    "Listening"
+                } else {
+                    "Unavailable"
+                }
+            } else {
+                "Ready"
+            }
         };
-        let heading = if active {
+        let heading = if view.receiving_only {
+            if active {
+                "Send something from your phone."
+            } else {
+                "Preparing your receive link…"
+            }
+        } else if tool_mode {
+            if view.image_opened_at.is_some() {
+                "Your snip reached your phone."
+            } else if active {
+                "Your Windows snip is ready."
+            } else if view.busy {
+                "Preparing your Windows snip…"
+            } else if waiting_for_snip {
+                "Finish your Windows snip."
+            } else {
+                "Windows snips to phone."
+            }
+        } else if active {
             "Your image is ready."
         } else if view.busy {
             "Preparing your share…"
@@ -653,6 +963,20 @@ impl Render for ShareWindow {
                 button("stop", "Stop sharing", true, false, move |_, _| {
                     state.stop.store(true, Ordering::Relaxed);
                 })
+                .flex_1(),
+            );
+        } else if tool_mode {
+            controls = controls.child(
+                button(
+                    "tool-listen-in-tray",
+                    "Keep listening in tray",
+                    listening,
+                    true,
+                    {
+                        let state = self.state.clone();
+                        move |window, _| hide_window(window, &state)
+                    },
+                )
                 .flex_1(),
             );
         } else {
@@ -679,6 +1003,20 @@ impl Render for ShareWindow {
                 .flex_1(),
             );
         }
+        if !view.busy {
+            let state = self.state.clone();
+            let capture = self.capture.clone();
+            controls = controls.child(
+                button(
+                    "receive-from-phone",
+                    "Receive from phone",
+                    can_capture,
+                    false,
+                    move |_, _| state.request_receive(&capture),
+                )
+                .flex_1(),
+            );
+        }
         let displayed = if view.use_ip_address {
             &view.ip_qr
         } else {
@@ -700,18 +1038,38 @@ impl Render for ShareWindow {
         if let Some(qr) = displayed {
             share_card = share_card.child(qr_card(qr.clone()));
         } else {
-            share_card = share_card.child(illustration()).child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(MUTED))
-                    .child(if view.cloud_active {
+            share_card = share_card
+                .when(!tool_mode, |card| card.child(illustration()))
+                .when(tool_mode, |card| {
+                    card.child(
+                        div()
+                            .size(px(112.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_xl()
+                            .bg(rgb(0x253e38))
+                            .text_color(rgb(MINT))
+                            .text_size(px(32.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("QR"),
+                    )
+                })
+                .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child(
+                    if view.cloud_active {
                         "Paste a provider sharing link below"
                     } else if view.busy {
                         "Setting up your local connection"
+                    } else if tool_mode {
+                        if waiting_for_snip {
+                            "Waiting for your new clipboard image"
+                        } else {
+                            "Your Windows snip’s QR will appear here"
+                        }
                     } else {
                         "Capture your screen to begin"
-                    }),
-            );
+                    },
+                ));
         }
         let mut content = div()
             .id("content")
@@ -724,6 +1082,7 @@ impl Render for ShareWindow {
             .flex()
             .flex_col()
             .gap_4()
+            .child(self.app_mode_selector(&view))
             .child(
                 div()
                     .flex()
@@ -740,10 +1099,15 @@ impl Render for ShareWindow {
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(rgb(MUTED))
-                            .child(view.status.clone()),
+                            .child(if tool_mode && !view.busy && !active {
+                                if waiting_for_snip { "Finish your selection in Windows. Your snip will be shared when its image reaches the clipboard.".to_string() }
+                                else if listening { "Use Windows Snipping Tool as usual. Tool2Phone takes care of the QR and phone connection.".to_string() }
+                                else { "The Windows snip listener is unavailable in this session. See the details below.".to_string() }
+                            } else { view.status.clone() }),
                     ),
             )
-            .child({
+            .when(tool_mode && !view.receiving_only, |content| content.child(self.tool2phone_instructions(waiting_for_snip, listening, &view)))
+            .when(!tool_mode, |content| content.child({
                 let mut modes = div().flex().gap_1().p_1().rounded_lg().bg(rgb(0x0e1318));
                 for (id, label, mode) in [
                     ("capture-screen", "Screen", CaptureMode::Screen),
@@ -773,8 +1137,8 @@ impl Render for ShareWindow {
                     );
                 }
                 modes
-            });
-        if view.capture_mode == CaptureMode::Screen {
+            }));
+        if !tool_mode && view.capture_mode == CaptureMode::Screen {
             let state = self.state.clone();
             let checked = view.all_screens;
             let label = div()
@@ -828,6 +1192,38 @@ impl Render for ShareWindow {
             );
         }
         content = content.child(share_card);
+        if active {
+            let notification_state = self.state.clone();
+            content = content.child(
+                button(
+                    "show-windows-qr",
+                    "Show QR in Windows notification",
+                    true,
+                    false,
+                    move |_, _| notification_state.show_qr_notification(),
+                )
+                .h(px(34.)),
+            );
+        }
+        if !view.notification_message.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MINT))
+                    .child(view.notification_message.clone()),
+            );
+            content = content.child(
+                button(
+                    "open-windows-notifications",
+                    "Windows notification settings",
+                    true,
+                    false,
+                    move |_, cx| cx.open_url("ms-settings:notifications"),
+                )
+                .h(px(28.))
+                .text_size(px(11.)),
+            );
+        }
         if view.can_use_cloud {
             let state = self.state.clone();
             content = content.child(button(
@@ -926,7 +1322,9 @@ impl Render for ShareWindow {
                         button(
                             "change-hotkey",
                             if recording { "Cancel" } else { "Change hotkey" },
-                            !view.busy && !view.finished,
+                            crate::session::current().hotkey_enabled
+                                && !view.busy
+                                && !view.finished,
                             false,
                             move |_, cx| {
                                 let mut view = hotkey_state.view.lock().unwrap();
@@ -947,17 +1345,21 @@ impl Render for ShareWindow {
                         .text_size(px(11.)),
                     ),
             );
-        content = content.child(
-            hotkey_settings.when(!view.hotkey_message.is_empty(), |element| {
-                element.child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(rgb(MUTED))
-                        .child(view.hotkey_message.clone()),
-                )
-            }),
-        );
+        if !tool_mode {
+            content = content.child(hotkey_settings.when(
+                !view.hotkey_message.is_empty(),
+                |element| {
+                    element.child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(rgb(MUTED))
+                            .child(view.hotkey_message.clone()),
+                    )
+                },
+            ));
+        }
+        content = content.child(self.receive_settings(&view));
         content = content.child(self.cloud_settings(&view));
         let update_state = self.state.clone();
         let check_state = self.state.clone();
@@ -1064,11 +1466,12 @@ impl Render for ShareWindow {
         content = content.child(div().flex_none().flex().flex_col().gap_2().p_3().rounded_lg()
             .bg(rgb(PANEL)).border_1().border_color(rgb(BORDER))
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Background & startup"))
-            .child(checkbox("start-with-windows", "Start with Windows", view.start_with_windows, move |_, cx| {
+            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(crate::session::current().notice.clone()))
+            .when(crate::session::current().startup_allowed, |panel|panel.child(checkbox("start-with-windows", "Start with Windows", view.start_with_windows, move |_, cx| {
                 let enabled = !startup_state.view.lock().unwrap().start_with_windows;
                 startup_state.set_start_with_windows(enabled);
                 cx.refresh_windows();
-            }))
+            })))
             .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Starts in the notification area. Close or minimize hides this window; click the tray icon to reopen it. Quit exits and runs cleanup."))
             .when(!view.startup_message.is_empty(), |element| element.child(div().text_size(px(11.)).text_color(rgb(MINT)).child(view.startup_message.clone())))
             .child(button("quit-app", "Quit Snip2Phone", true, false, move |_, _| { quit_state.closed.store(true, Ordering::Relaxed); }).h(px(32.))));
@@ -1177,7 +1580,7 @@ impl Render for ShareWindow {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Snip2Phone"),
+                                    .child(app_title),
                             ),
                     )
                     .child(
@@ -1278,7 +1681,7 @@ pub(super) fn run(
                 focus: false,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Snip2Phone".into()),
+                    title: Some(crate::session::current().label.into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),

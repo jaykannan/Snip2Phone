@@ -14,6 +14,10 @@ pub(crate) struct Settings {
     pub delete_on_close: bool,
     pub delete_after_timeout: bool,
     pub timeout_minutes: u64,
+    pub receive_snip_folder: Option<PathBuf>,
+    pub receive_tool_folder: Option<PathBuf>,
+    #[cfg(windows)]
+    pub tool2phone_enabled: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -23,23 +27,34 @@ impl Default for Settings {
             delete_on_close: true,
             delete_after_timeout: true,
             timeout_minutes: 15,
+            receive_snip_folder: None,
+            receive_tool_folder: None,
+            #[cfg(windows)]
+            tool2phone_enabled: false,
         }
     }
 }
 
 pub(crate) fn settings_path() -> Option<PathBuf> {
     #[cfg(windows)]
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    {
+        Some(crate::session::current().data_dir.join("sharing.json"))
+    }
     #[cfg(not(windows))]
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")));
-    root.map(|path| path.join("Snip2Phone/sharing.json"))
+    {
+        let root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".config")));
+        root.map(|path| path.join("Snip2Phone/sharing.json"))
+    }
 }
 
 impl Settings {
     pub fn load() -> Result<Self, String> {
         let path = settings_path().ok_or("The settings directory is unavailable")?;
+        Self::load_from(&path)
+    }
+    fn load_from(path: &Path) -> Result<Self, String> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -57,6 +72,9 @@ impl Settings {
     }
     pub fn save(&self) -> Result<(), String> {
         let path = settings_path().ok_or("The settings directory is unavailable")?;
+        self.save_to(&path)
+    }
+    fn save_to(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
             .ok_or("The settings directory is unavailable")?;
@@ -206,6 +224,32 @@ pub(crate) fn filename(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn remembers_the_last_mode_when_existing_settings_are_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sharing.json");
+        std::fs::write(&path, br#"{"timeout_minutes":5}"#).unwrap();
+        let mut settings = Settings::load_from(&path).unwrap();
+        assert!(!settings.tool2phone_enabled);
+        settings.receive_snip_folder = Some(folder.path().join("downloads"));
+        settings.receive_tool_folder = Some(folder.path().join("screenshots"));
+        for tool_mode in [true, false, true] {
+            settings.tool2phone_enabled = tool_mode;
+            settings.save_to(&path).unwrap();
+            settings = Settings::load_from(&path).unwrap();
+            assert_eq!(settings.tool2phone_enabled, tool_mode);
+            assert_eq!(settings.timeout_minutes, 5);
+            assert_eq!(
+                settings.receive_snip_folder,
+                Some(folder.path().join("downloads"))
+            );
+            assert_eq!(
+                settings.receive_tool_folder,
+                Some(folder.path().join("screenshots"))
+            );
+        }
+    }
     #[test]
     fn cleanup_only_deletes_copies_created_by_the_app() {
         let directory = tempfile::tempdir().unwrap();

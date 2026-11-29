@@ -1,5 +1,6 @@
 #include <winver.h>
 1 ICON "assets/snip2phone.ico"
+2 ICON "assets/tool2phone.ico"
 1 VERSIONINFO
 FILEVERSION S2P_VERSION_NUM
 PRODUCTVERSION S2P_VERSION_NUM
