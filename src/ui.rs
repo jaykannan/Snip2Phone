@@ -64,6 +64,14 @@ pub(crate) struct State {
     pub tray_available: AtomicBool,
     #[cfg(windows)]
     pub show_window: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub capture_hiding: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub capture_hidden: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub window_visible: AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub linux_hotkey: Mutex<crate::linux_hotkey::Hotkey>,
     pub view: Mutex<View>,
     started: Instant,
     pub stop: AtomicBool,
@@ -87,9 +95,16 @@ impl State {
             Ok(hotkey) => (hotkey, None),
             Err(error) => (crate::hotkey::Hotkey::default(), Some(error)),
         };
+        #[cfg(target_os = "linux")]
+        let (linux_hotkey, linux_hotkey_error) = match crate::linux_hotkey::Hotkey::load() {
+            Ok(hotkey) => (hotkey, None),
+            Err(error) => (crate::linux_hotkey::Hotkey::default(), Some(error)),
+        };
         #[cfg(windows)]
         let ready_message = format!("Ready. Press {} or Capture.", hotkey.label());
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let ready_message = format!("Ready. Press {} or Capture.", linux_hotkey.label());
+        #[cfg(not(any(windows, target_os = "linux")))]
         let ready_message = "Ready. Press Ctrl+Alt+Print Screen or Capture.".into();
         let state = Arc::new(Self {
             started: Instant::now(),
@@ -97,6 +112,14 @@ impl State {
             tray_available: AtomicBool::new(false),
             #[cfg(windows)]
             show_window: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            capture_hiding: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            capture_hidden: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            window_visible: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            linux_hotkey: Mutex::new(linux_hotkey),
             view: Mutex::new(View {
                 #[cfg(windows)]
                 start_with_windows,
@@ -148,6 +171,12 @@ impl State {
         if let Some(error) = settings_error {
             state.log(format!(
                 "Could not load saved shortcut; using the default: {error}"
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(error) = linux_hotkey_error {
+            state.log(format!(
+                "Could not load Linux shortcut; using default: {error}"
             ));
         }
         if let Some(error) = cloud_error {
@@ -319,10 +348,14 @@ pub(crate) struct Ui {
     pub state: Arc<State>,
     #[cfg(windows)]
     window: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    window: Option<std::thread::JoinHandle<()>>,
 }
 impl Ui {
     pub fn new(capture: Sender<()>, start_hidden: bool) -> Self {
         let state = State::new();
+        #[cfg(target_os = "linux")]
+        state.window_visible.store(!start_hidden, Ordering::Relaxed);
         let cleanup_state = state.clone();
         std::thread::spawn(move || {
             while !cleanup_state.closed.load(Ordering::Relaxed) {
@@ -340,11 +373,23 @@ impl Ui {
                 }
             }))
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let window = {
+            let state = state.clone();
+            Some(std::thread::spawn(move || {
+                if let Err(error) = linux::run(state.clone(), capture, start_hidden) {
+                    eprintln!("Could not open Snip2Phone window: {error}");
+                    state.closed.store(true, Ordering::Relaxed);
+                }
+            }))
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (capture, start_hidden);
         Self {
             state,
             #[cfg(windows)]
+            window,
+            #[cfg(target_os = "linux")]
             window,
         }
     }
@@ -409,6 +454,19 @@ impl Ui {
             // Let the minimize animation finish before showing the selector.
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.state.capture_hiding.store(true, Ordering::Relaxed);
+            let started = Instant::now();
+            while !self.state.capture_hidden.load(Ordering::Relaxed) {
+                if self.closed() || started.elapsed() > std::time::Duration::from_secs(3) {
+                    self.state.capture_hiding.store(false, Ordering::Relaxed);
+                    return Err("Could not hide the app before capture".into());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         Ok(())
     }
     pub fn restore_after_capture(&self) {
@@ -416,6 +474,11 @@ impl Ui {
         {
             self.state.view.lock().unwrap().capture_visibility =
                 CaptureVisibility::RestoreRequested;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.state.capture_hiding.store(false, Ordering::Relaxed);
+            self.state.capture_hidden.store(false, Ordering::Relaxed);
         }
     }
     pub fn reset_stop(&self) {
@@ -448,16 +511,24 @@ impl Ui {
     }
     pub fn wait(mut self) {
         self.state.view.lock().unwrap().finished = true;
+        self.state.closed.store(true, Ordering::Relaxed);
         #[cfg(windows)]
         if let Some(window) = self.window.take() {
             let _ = window.join();
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.window.take() {
+            let _ = window.join();
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = &mut self;
         self.state.closed.store(true, Ordering::Relaxed);
         self.state.cleanup_copies(true);
     }
 }
+#[cfg(target_os = "linux")]
+#[path = "ui/linux.rs"]
+mod linux;
 #[cfg(windows)]
 #[path = "ui/gpui_window.rs"]
 mod native;
