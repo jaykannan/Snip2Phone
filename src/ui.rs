@@ -22,6 +22,8 @@ pub(crate) enum CaptureVisibility {
 }
 pub(crate) struct View {
     #[cfg(windows)]
+    pub updates: crate::updater::View,
+    #[cfg(windows)]
     pub start_with_windows: bool,
     #[cfg(windows)]
     pub startup_message: String,
@@ -61,6 +63,12 @@ pub(crate) struct View {
 }
 pub(crate) struct State {
     #[cfg(windows)]
+    pub update_check: AtomicBool,
+    #[cfg(windows)]
+    pub update_download: AtomicBool,
+    #[cfg(windows)]
+    pub update_restart: AtomicBool,
+    #[cfg(windows)]
     pub tray_available: AtomicBool,
     #[cfg(windows)]
     pub show_window: AtomicBool,
@@ -94,10 +102,18 @@ impl State {
         let state = Arc::new(Self {
             started: Instant::now(),
             #[cfg(windows)]
+            update_check: AtomicBool::new(false),
+            #[cfg(windows)]
+            update_download: AtomicBool::new(false),
+            #[cfg(windows)]
+            update_restart: AtomicBool::new(false),
+            #[cfg(windows)]
             tray_available: AtomicBool::new(false),
             #[cfg(windows)]
             show_window: AtomicBool::new(false),
             view: Mutex::new(View {
+                #[cfg(windows)]
+                updates: crate::updater::initialize(),
                 #[cfg(windows)]
                 start_with_windows,
                 #[cfg(windows)]
@@ -323,6 +339,8 @@ pub(crate) struct Ui {
 impl Ui {
     pub fn new(capture: Sender<()>, start_hidden: bool) -> Self {
         let state = State::new();
+        #[cfg(windows)]
+        crate::updater::start(state.clone());
         let cleanup_state = state.clone();
         std::thread::spawn(move || {
             while !cleanup_state.closed.load(Ordering::Relaxed) {

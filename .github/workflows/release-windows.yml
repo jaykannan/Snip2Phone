@@ -1,0 +1,97 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Validate tag and stamp Cargo versions
+        id: version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = python scripts/set_version.py --tag $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid Windows release tag' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - run: python -m unittest discover -s scripts -p test_set_version.py
+      - run: cargo fmt --check
+      - run: cargo test --release --locked
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo build --release --locked
+      - name: Install pinned WiX tooling
+        run: dotnet tool install wix --version 5.0.2 --tool-path target/tools
+      - name: Build per-user x64 MSI and portable EXE
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = $env:RELEASE_VERSION
+          $prefix = "Snip2Phone-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $notes = "release-notes/v$version.md"
+          if (!(Test-Path -LiteralPath $notes)) { throw "Missing functional release notes: $notes" }
+          Copy-Item -LiteralPath $notes -Destination dist/RELEASE_NOTES.md
+          Copy-Item target/release/snip2phone.exe "dist/$prefix.exe"
+          & target/tools/wix.exe build installer/Snip2Phone.wxs -arch x64 -d "Version=$version" -d "ExePath=$((Resolve-Path target/release/snip2phone.exe).Path)" -out "dist/$prefix.msi"
+          if ($LASTEXITCODE -ne 0) { throw 'MSI build failed' }
+          ./scripts/verify_windows_package.ps1 -Version $version -Exe "dist/$prefix.exe" -Msi "dist/$prefix.msi"
+          Get-ChildItem dist -File | Where-Object Extension -in '.exe','.msi' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/*.exe
+            dist/*.msi
+            dist/SHA256SUMS
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+      - name: Publish complete release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "Published release already exists; refusing to overwrite updater assets."
+              exit 1
+            fi
+            gh release edit "$RELEASE_TAG" --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$RELEASE_TAG" dist/*.exe dist/*.msi dist/SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Snip2Phone $RELEASE_TAG" --notes-file dist/RELEASE_NOTES.md dist/*.exe dist/*.msi dist/SHA256SUMS
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false

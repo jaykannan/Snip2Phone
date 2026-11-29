@@ -1,0 +1,41 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Snip2Phone" Manufacturer="JayKannan" Version="$(var.Version)"
+           UpgradeCode="D2F12A29-F618-4D78-B921-3970EDE006D8" Scope="perUser" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Snip2Phone is already installed." Schedule="afterInstallInitialize" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="assets/snip2phone.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/jaykannan/Snip2Phone" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Snip2Phone">
+          <Component Id="Application" Guid="A7B037E9-1257-49EB-93FB-6F5725C1B865">
+            <File Id="AppExe" Source="$(var.ExePath)" Name="snip2phone.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Snip2Phone\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="Snip2Phone">
+        <Component Id="StartMenu" Guid="*">
+          <Shortcut Id="StartMenuShortcut" Name="Snip2Phone" Target="[INSTALLFOLDER]snip2phone.exe" Arguments="--show" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+          <RegistryValue Root="HKCU" Key="Software\Snip2Phone\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="MainFeature" Title="Snip2Phone" Level="1">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+    <!-- Real uninstall clears only this app's opt-in startup value; major upgrades preserve it. -->
+    <CustomAction Id="CleanupStartup" FileRef="AppExe" ExeCommand="--uninstall-cleanup"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanupStartup" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

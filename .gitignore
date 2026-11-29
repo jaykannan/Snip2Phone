@@ -5,3 +5,6 @@
 *.jpeg
 .env
 !/assets/snip2phone.png
+
+__pycache__/
+*.pyc

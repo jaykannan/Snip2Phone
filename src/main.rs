@@ -14,6 +14,8 @@ mod startup;
 #[cfg(windows)]
 mod tray;
 mod ui;
+#[cfg(windows)]
+mod updater;
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
@@ -443,6 +445,22 @@ async fn main() {
         );
     }
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.get(1).map(String::as_str) == Some("--uninstall-cleanup") {
+        if let Err(error) = startup::set_enabled(false) {
+            eprintln!("Could not remove Snip2Phone startup entry: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if updater::handle_helper(&args) {
+        return;
+    }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("Snip2Phone {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let input = args
         .windows(2)
         .find(|w| w[0] == "--image")
@@ -469,7 +487,11 @@ async fn main() {
         "Snip2Phone ready. Activity stays in memory; Image contents and cloud links are excluded.",
     );
     run(input, hotkey_tx, hotkey_rx, &ui).await;
+    #[cfg(windows)]
+    let update_state = ui.state.clone();
     ui.wait();
+    #[cfg(windows)]
+    updater::on_exit(&update_state);
 }
 async fn run(
     input: Option<PathBuf>,

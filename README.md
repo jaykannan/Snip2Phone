@@ -42,6 +42,12 @@ Original files passed with `--image` are always preserved. Deleting a synced cop
 
 Settings, including a supplied shared folder link, are stored locally in `%LOCALAPPDATA%\Snip2Phone\sharing.json`. Activity logs start hidden, stay in memory and exclude image contents and provider links.
 
+## Windows installation and self-updates
+
+Tagged stable releases publish a per-user MSI installer and a portable EXE. Release builds check GitHub releases in the background, verifies the download against GitHub’s SHA-256 digest, and applies a finished update when you Quit. Closing to the tray keeps the current version running. **Install and restart** is available after sharing stops. A small version indicator appears in the title bar when an update is available. Click it to read that version’s GitHub release notes inside the app, with a link to the exact release page. Notes stay available with staged updates after restart. The Updates panel also offers manual checks, release notes and an automatic-download checkbox.
+
+MSI installations update through Windows Installer; portable copies use Rust’s `self-replace` to keep their existing location. Debug builds do not make online update checks or apply staged updates, and leave release-build preferences untouched. The release tag supplies the app, EXE and MSI versions. See [release workflow, versioning and updater details](docs/RELEASING.md). Artifacts are currently unsigned; actual two-version upgrade/rollback testing remains required before broad distribution.
+
 ## Build and run
 
 Install Rust stable and, on Windows, the MSVC C++ build tools and Windows SDK.
@@ -55,7 +61,7 @@ cargo clippy --all-targets -- -D warnings
 
 Run `target/release/snip2phone.exe` on Windows, or use `--image path/to/sample.png` to share an existing PNG/JPEG. The usage is `snip2phone [--image path] [--show] [--background]`.
 
-Windows is the current interactive target. Linux and macOS retain capture/hotkey and LAN code but have no graphical sharing/fallback controls; see [platform support](docs/PLATFORM_SUPPORT.md). Linux native capture requires desktop build libraries listed in the CI workflow.
+Windows is the current interactive target. Linux and macOS retain capture/hotkey and LAN code but have no graphical sharing/fallback controls; see [platform support](docs/PLATFORM_SUPPORT.md). Linux native capture requires desktop build libraries such as PipeWire, XKB, Wayland, GBM/EGL and Xtst development packages. CI runs only for version-tag pushes, using the Windows release workflow.
 
 The app does not change Wi-Fi settings or implement a captive portal. LAN HTTP is unauthenticated and available to devices able to reach the selected IPv4 interface on port 8080 during sharing. Use a trusted network. Windows attempts scoped temporary firewall rules for TCP 8080 and mDNS UDP 5353; Windows permissions can prevent adding them.
 
