@@ -14,6 +14,8 @@ pub(crate) struct Settings {
     pub delete_on_close: bool,
     pub delete_after_timeout: bool,
     pub timeout_minutes: u64,
+    pub stop_sharing_when_idle: bool,
+    pub share_idle_minutes: u64,
     pub receive_snip_folder: Option<PathBuf>,
     pub receive_tool_folder: Option<PathBuf>,
     #[cfg(windows)]
@@ -27,6 +29,8 @@ impl Default for Settings {
             delete_on_close: true,
             delete_after_timeout: true,
             timeout_minutes: 15,
+            stop_sharing_when_idle: true,
+            share_idle_minutes: 5,
             receive_snip_folder: None,
             receive_tool_folder: None,
             #[cfg(windows)]
@@ -65,6 +69,7 @@ impl Settings {
         let mut settings: Self =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         settings.timeout_minutes = settings.timeout_minutes.clamp(1, 1440);
+        settings.share_idle_minutes = settings.share_idle_minutes.clamp(1, 1440);
         if let Some(link) = &settings.folder_link {
             validate_link(link)?;
         }
@@ -224,6 +229,27 @@ pub(crate) fn filename(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_timeout_migrates_old_settings_and_round_trips_with_bounds() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        std::fs::write(&path, br#"{"timeout_minutes":15}"#).unwrap();
+        let mut settings = Settings::load_from(&path).unwrap();
+        assert!(settings.stop_sharing_when_idle);
+        assert_eq!(settings.share_idle_minutes, 5);
+        settings.stop_sharing_when_idle = false;
+        settings.share_idle_minutes = 60;
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert!(!loaded.stop_sharing_when_idle);
+        assert_eq!(loaded.share_idle_minutes, 60);
+        settings.share_idle_minutes = 0;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap().share_idle_minutes, 1);
+        settings.share_idle_minutes = u64::MAX;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap().share_idle_minutes, 1440);
+    }
     #[cfg(windows)]
     #[test]
     fn remembers_the_last_mode_when_existing_settings_are_replaced() {

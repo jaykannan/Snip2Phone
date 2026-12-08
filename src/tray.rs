@@ -2,6 +2,7 @@
 use crate::ui::State;
 use std::cell::Cell;
 use std::sync::{Arc, atomic::Ordering, mpsc::Sender};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -26,6 +27,7 @@ struct Context {
     icons: [HICON; 2],
     displayed_tool_mode: Cell<bool>,
     taskbar_created: u32,
+    retry_at: Cell<Option<Instant>>,
 }
 
 impl Context {
@@ -56,7 +58,9 @@ impl Context {
     }
     fn add(&self, window: HWND) -> bool {
         let mut data = self.data(window);
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool()
+            && !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+        {
             return false;
         }
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -65,7 +69,27 @@ impl Context {
             .set(self.state.tool2phone_enabled.load(Ordering::Relaxed));
         true
     }
+    fn recovery_result(&self, available: bool) {
+        self.state
+            .tray_available
+            .store(available, Ordering::Relaxed);
+        self.retry_at
+            .set((!available).then(|| Instant::now() + Duration::from_secs(1)));
+        // Explorer can be unavailable briefly after resume. Recovery must never
+        // promote a hidden app to the foreground; explicit Open still works.
+    }
     fn refresh_mode(&self, window: HWND) {
+        if let Some(at) = self.retry_at.get() {
+            if Instant::now() >= at {
+                let available = self.add(window);
+                self.recovery_result(available);
+                if available {
+                    self.state
+                        .log("Tray icon restored without opening the window.");
+                }
+            }
+            return;
+        }
         let tool_mode = self.state.tool2phone_enabled.load(Ordering::Relaxed);
         if tool_mode != self.displayed_tool_mode.get()
             && unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data(window)) }.as_bool()
@@ -188,14 +212,10 @@ unsafe extern "system" fn procedure(
         }
         if message == context.taskbar_created && message != 0 {
             let available = context.add(window);
-            context
-                .state
-                .tray_available
-                .store(available, Ordering::Relaxed);
+            context.recovery_result(available);
             if !available {
-                context.state.show_window.store(true, Ordering::Relaxed);
                 context.state.log(
-                    "Could not restore the tray icon after Explorer restarted. Showing the window.",
+                    "Windows is rebuilding the notification area. Retrying the tray icon quietly.",
                 );
             }
             return LRESULT(0);
@@ -237,6 +257,7 @@ impl Tray {
                 icons,
                 displayed_tool_mode: Cell::new(initial_mode),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                retry_at: Cell::new(None),
             });
             let class_name = HSTRING::from(crate::session::current().tray_class.as_str());
             let class = WNDCLASSW {
@@ -321,7 +342,15 @@ mod tests {
             icons: [HICON::default(); 2],
             displayed_tool_mode: Cell::new(false),
             taskbar_created: 0,
+            retry_at: Cell::new(None),
         };
+        context.recovery_result(false);
+        assert!(context.retry_at.get().is_some());
+        assert!(!state.show_window.load(Ordering::Relaxed));
+        context.recovery_result(true);
+        assert!(context.retry_at.get().is_none());
+        assert!(state.tray_available.load(Ordering::Relaxed));
+        assert!(!state.show_window.load(Ordering::Relaxed));
         context.action(SHOW);
         assert!(state.show_window.load(Ordering::Relaxed));
         assert!(!state.closed.load(Ordering::Relaxed));

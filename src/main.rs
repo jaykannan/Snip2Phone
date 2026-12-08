@@ -76,6 +76,7 @@ impl Share {
             return;
         }
         let mut view = self.ui.view.lock().unwrap();
+        view.share_last_activity = Some(std::time::SystemTime::now());
         if view.client_connected {
             return;
         }
@@ -110,14 +111,17 @@ async fn home(State(share): State<Share>) -> Html<String> {
         None => format!("{:.0} KB", share.bytes.len() as f64 / 1024.),
     };
     let settings = share.ui.view.lock().unwrap().cloud_settings.clone();
-    let cleanup = if settings.delete_after_timeout {
+    let mut cleanup = if settings.delete_after_timeout {
         format!(
             "Automatic cleanup waits until the image is opened, then starts the {}-minute timer set on your computer. Save or share the image before that timer ends.",
             settings.timeout_minutes
         )
     } else {
-        "Automatic timeout is off. The link remains available until sharing is stopped or the computer’s app closes.".into()
+        "Automatic image cleanup is off. Sharing can still end when stopped, on idle timeout, or when the computer app closes.".into()
     };
+    if settings.stop_sharing_when_idle {
+        cleanup.push_str(&format!(" The connection also closes after {} minutes without activity. Reopen sharing on the computer if it expires.", settings.share_idle_minutes));
+    }
     Html(
         include_str!("web/share.html")
             .replace("{{icon}}", include_str!("../assets/snip2phone.svg"))
@@ -211,6 +215,9 @@ async fn request_log(
         _ => "Image landing page requested",
     };
     let mut response = next.run(request).await;
+    if response.status().is_success() {
+        share.ui.record_share_activity();
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -393,6 +400,7 @@ async fn serve(
         }
         std::future::pending::<()>().await;
     };
+    let mut idle_expired = false;
     let outcome = tokio::select! {
         result = axum::serve(listener,app.into_make_service_with_connect_info::<SocketAddr>()) => {
             if let Err(error) = result { ui.status(format!("Sharing failed: {error}"), false); }
@@ -403,12 +411,24 @@ async fn serve(
         _ = shutdown_signal() => SessionOutcome::Stopped,
         _ = ui.cancelled() => SessionOutcome::Stopped,
         _ = ui.cloud_requested() => SessionOutcome::UseCloud,
+        _ = ui.idle_timeout() => {
+            idle_expired = true;
+            ui.state.log("Sharing stopped after the configured idle timeout. Ready for another capture.");
+            SessionOutcome::Stopped
+        },
         _ = wait_for_expiry(ui) => {
             ui.state.log("Screenshot timeout reached. The LAN image has been released.");
             SessionOutcome::Stopped
         },
     };
-    ui.status("LAN sharing stopped.", false);
+    ui.status(
+        if idle_expired {
+            "Sharing timed out. Ready for another capture."
+        } else {
+            "LAN sharing stopped. Ready for another capture."
+        },
+        false,
+    );
     outcome
 }
 async fn serve_cloud(bytes: &[u8], ui: &ui::Ui) {
@@ -424,6 +444,7 @@ async fn serve_cloud(bytes: &[u8], ui: &ui::Ui) {
                 {
                     let mut view = ui.state.view.lock().unwrap();
                     view.cloud_active = true;
+                    view.share_last_activity = Some(std::time::SystemTime::now());
                     view.saved_path = Some(path.clone());
                     view.status = format!(
                         "Saved {}. Wait for cloud sync, then open the shared link.",
@@ -442,7 +463,7 @@ async fn serve_cloud(bytes: &[u8], ui: &ui::Ui) {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 };
-                tokio::select! { _=ui.cancelled()=>{}, _=shutdown_signal()=>{}, _=removed=>{} }
+                tokio::select! { _=ui.cancelled()=>{}, _=shutdown_signal()=>{}, _=removed=>{}, _=ui.idle_timeout()=>{ ui.state.log("Cloud sharing UI closed after the configured idle timeout. Provider links and saved files follow their own lifetime."); } }
                 ui.status(
                     "Cloud sharing stopped. Saved copies follow the cleanup options.",
                     false,

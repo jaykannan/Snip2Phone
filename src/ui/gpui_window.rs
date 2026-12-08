@@ -712,6 +712,68 @@ impl ShareWindow {
             ))
     }
 
+    fn sharing_timeout_settings(&self, view: &View) -> impl IntoElement {
+        let state = self.state.clone();
+        let mut panel = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Sharing timeout"),
+            )
+            .child(checkbox(
+                "stop-idle-sharing",
+                "Stop sharing when idle",
+                view.cloud_settings.stop_sharing_when_idle,
+                move |_, cx| {
+                    state.update_cloud_settings(|settings| {
+                        settings.stop_sharing_when_idle = !settings.stop_sharing_when_idle
+                    });
+                    cx.refresh_windows();
+                },
+            ));
+        if view.cloud_settings.stop_sharing_when_idle {
+            let mut durations = div().flex().gap_1();
+            for (id, label, minutes) in [
+                ("idle-1", "1 min", 1),
+                ("idle-5", "5 min", 5),
+                ("idle-15", "15 min", 15),
+                ("idle-60", "1 hour", 60),
+            ] {
+                let state = self.state.clone();
+                durations = durations.child(
+                    button(
+                        id,
+                        label,
+                        true,
+                        view.cloud_settings.share_idle_minutes == minutes,
+                        move |_, cx| {
+                            state.update_cloud_settings(|settings| {
+                                settings.share_idle_minutes = minutes
+                            });
+                            cx.refresh_windows();
+                        },
+                    )
+                    .h(px(28.))
+                    .px_2()
+                    .flex_1(),
+                );
+            }
+            panel = panel.child(durations);
+        }
+        panel.child(div().text_size(px(11.)).line_height(px(16.)).text_color(rgb(MUTED)).child(
+            "Starts when sharing is ready, even if nobody opens it. Phone activity restarts the timer; uploads finish first. Returns to capture without changing your mode. Sleep time counts. Saved files follow cleanup settings; cloud provider links remain under your control."
+        ))
+    }
     fn cloud_settings(&self, view: &View) -> impl IntoElement {
         let state = self.state.clone();
         let mut panel = div().flex_none().flex().flex_col().gap_2().p_3()
@@ -1359,6 +1421,7 @@ impl Render for ShareWindow {
                 },
             ));
         }
+        content = content.child(self.sharing_timeout_settings(&view));
         content = content.child(self.receive_settings(&view));
         content = content.child(self.cloud_settings(&view));
         let update_state = self.state.clone();
