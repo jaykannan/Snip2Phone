@@ -11,6 +11,8 @@ git push origin v0.2.0
 
 The workflow stamps its build checkout's Cargo.toml and the root entry in Cargo.lock using `scripts/set_version.py`. The same version supplies `CARGO_PKG_VERSION`, `--version`, the Updates panel, EXE FileVersion/ProductVersion strings and MSI ProductVersion. The numeric EXE version adds a fourth zero. It does not commit a generated version change back to the branch. To keep the tagged source version aligned too, run `python scripts/set_version.py --tag v0.2.0` locally and commit Cargo.toml/Cargo.lock before tagging.
 
+Workflow actions are pinned to reviewed full commit hashes, with their release versions in comments. The GitHub-maintained JavaScript actions use Node.js 24 on GitHub-hosted runners; checkout does not persist its token. Update the hash and version comment together after checking upstream runtime requirements and artifact upload/download compatibility. Workflow maintenance on main does not alter an existing release tag or trigger a build; the changes take effect at the next explicitly requested version tag.
+
 The Windows job runs formatting, Rust tests, Clippy, release compilation and Python version-stamping tests. WiX 5.0.2 builds an x64 per-user MSI. `verify_windows_package.ps1` opens the MSI database read-only and checks the package version, embedded EXE version and installation scope. No installer is executed during CI.
 
 Artifacts are:
