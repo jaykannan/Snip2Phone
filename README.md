@@ -6,6 +6,12 @@ Capture on your Windows PC, scan a QR code, and open the image on your phone. Se
 
 [Download the latest release](https://github.com/jaykannan/Snip2Phone/releases/latest) · [User guide](docs/USAGE.md) · [Roadmap](docs/ROADMAP.md)
 
+## Privacy first
+
+Snip2Phone offers a privacy-focused way to share between phone and PC over your own LAN, without requiring Microsoft Phone Link, iCloud, a cloud account or a companion phone app. Local transfers go directly between your devices; cloud-folder sharing is an optional fallback you choose explicitly. Use a trusted network: LAN sharing currently uses unencrypted HTTP.
+
+The same browser-and-QR approach is a viable direction for a **Linux desktop UI**, bringing local phone sharing to Linux without those service dependencies. The Linux UI is planned; Windows currently provides the full interface. See [platform support](docs/PLATFORM_SUPPORT.md).
+
 ## Get started
 
 1. Install the Windows x64 MSI, or run the portable EXE. Open Snip2Phone from the system tray.

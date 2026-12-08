@@ -2,6 +2,14 @@
 
 Detailed Windows capture, sharing and cleanup options. See the [README](../README.md) for installation and a quick start.
 
+## Privacy and local sharing
+
+The default approach keeps shared images, videos and text on the direct LAN path between your phone and computer. It requires neither Microsoft Phone Link nor iCloud, a cloud account, or a companion app on the phone: the phone uses its browser. Internet access is optional for local transfers. Release update checks contact GitHub independently; screenshot contents and sharing links are not sent to the update service.
+
+Cloud-folder sharing is an explicit fallback. Selecting it lets your chosen sync client upload the app-created copy, subject to that provider's permissions, retention and deletion behavior.
+
+Privacy depends on the network as well as the app. The LAN server uses unencrypted HTTP and is reachable by devices with network access to it. Its upload session token is not a device login. Use a trusted private network, stop sharing when finished, and keep idle expiry enabled where appropriate. See [security details](SECURITY.md).
+
 ## Sharing
 
 1. Keep the computer and phone on the same local network. Internet access is optional.

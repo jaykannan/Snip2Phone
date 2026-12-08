@@ -15,3 +15,5 @@
 Windows x64 is the current usable desktop target. Builds alone do not establish cross-platform functionality. Linux requires screenshot/input desktop libraries and suitable X11/Wayland permissions. macOS requires Screen Recording and Accessibility/Input Monitoring permissions. Neither has had a verified device run.
 
 The application contains no Wi-Fi tethering or captive-portal backend. Cloud account sign-in is handled by the installed sync client. Native provider OAuth and remote deletion tracking are not implemented.
+
+A privacy-focused Linux desktop UI is planned as an extension of the shared LAN server, QR/mobile page and phone-to-PC transfer infrastructure. It would offer direct local sharing without a Phone Link or iCloud dependency. No Linux GUI is currently shipped; see the [roadmap](ROADMAP.md) for scope and verification requirements.
