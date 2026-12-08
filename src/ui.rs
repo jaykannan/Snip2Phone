@@ -66,6 +66,7 @@ pub(crate) struct View {
     pub can_use_cloud: bool,
     pub client_connected: bool,
     pub image_opened_at: Option<Instant>,
+    pub share_last_activity: Option<std::time::SystemTime>,
     pub cloud_active: bool,
     pub cloud_settings: crate::cloud::Settings,
     pub cloud_message: String,
@@ -205,6 +206,7 @@ impl State {
                 can_use_cloud: false,
                 client_connected: false,
                 image_opened_at: None,
+                share_last_activity: None,
                 cloud_active: false,
                 cloud_settings,
                 cloud_message: String::new(),
@@ -274,11 +276,13 @@ impl State {
             update(&mut view.cloud_settings);
             view.cloud_settings.timeout_minutes =
                 view.cloud_settings.timeout_minutes.clamp(1, 1440);
+            view.cloud_settings.share_idle_minutes =
+                view.cloud_settings.share_idle_minutes.clamp(1, 1440);
             view.cloud_settings.clone()
         };
         self.saved_copies.update_policy(&settings);
         self.view.lock().unwrap().cloud_message = match settings.save() {
-            Ok(()) => "Cloud and cleanup settings saved.".into(),
+            Ok(()) => "Sharing settings saved.".into(),
             Err(error) => format!("Settings active for this session; could not save: {error}"),
         };
     }
@@ -291,6 +295,7 @@ impl State {
         let mut view = self.view.lock().unwrap();
         match validated {
             Ok((link, qr)) if view.cloud_active && view.saved_path.is_some() => {
+                view.share_last_activity = Some(std::time::SystemTime::now());
                 view.qr = Some(qr);
                 view.ip_qr = None;
                 view.ip_url.clear();
@@ -324,6 +329,7 @@ impl State {
                 return;
             }
             view.image_opened_at = Some(Instant::now());
+            view.share_last_activity = Some(std::time::SystemTime::now());
             view.client_connected = true;
             view.status = if cloud {
                 "Image opened on phone — confirmed by you. Cleanup is now armed."
@@ -347,6 +353,18 @@ impl State {
                 settings.timeout_minutes
             ));
         }
+    }
+    pub fn record_share_activity(&self) {
+        self.view.lock().unwrap().share_last_activity = Some(std::time::SystemTime::now());
+    }
+    pub fn share_idle_expired(&self) -> bool {
+        let view = self.view.lock().unwrap();
+        view.cloud_settings.stop_sharing_when_idle
+            && view.share_last_activity.is_some_and(|at| {
+                at.elapsed().is_ok_and(|elapsed| {
+                    elapsed.as_secs() >= view.cloud_settings.share_idle_minutes.clamp(1, 1440) * 60
+                })
+            })
     }
     pub fn image_expired(&self) -> bool {
         let view = self.view.lock().unwrap();
@@ -459,6 +477,7 @@ impl State {
     pub fn show_qr_notification(&self) {
         let mut view = self.view.lock().unwrap();
         if view.qr.is_some() {
+            view.share_last_activity = Some(std::time::SystemTime::now());
             view.tool2phone_popup_until = Some(Instant::now() + crate::tool2phone::POPUP_TIME);
             view.notification_message = "Preparing Windows QR notification…".into();
         }
@@ -517,6 +536,7 @@ impl Ui {
         view.can_use_cloud = false;
         view.client_connected = false;
         view.image_opened_at = None;
+        view.share_last_activity = None;
         view.cloud_active = false;
         view.saved_path = None;
         view.ip_url.clear();
@@ -540,6 +560,7 @@ impl Ui {
         view.image_opened_at = None;
         view.url = url;
         view.qr = Some(qr);
+        view.share_last_activity = Some(std::time::SystemTime::now());
         #[cfg(windows)]
         if !view.receiving_only {
             view.tool2phone_popup_until = Some(Instant::now() + crate::tool2phone::POPUP_TIME);
@@ -597,9 +618,22 @@ impl Ui {
     pub async fn offer_cloud(&self, message: String) -> bool {
         self.status(message, true);
         self.state.view.lock().unwrap().can_use_cloud = true;
+        self.state.record_share_activity();
         tokio::select! {
             _ = self.cloud_requested() => true,
             _ = self.cancelled() => false,
+            _ = self.idle_timeout() => { self.status("Sharing timed out. Ready for another capture.", false); false },
+        }
+    }
+    pub async fn idle_timeout(&self) {
+        loop {
+            // Let an in-progress phone upload finish before returning to capture.
+            if self.state.share_idle_expired()
+                && self.state.incoming_uploads.available_permits() == 2
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
     pub async fn cancelled(&self) {
@@ -633,6 +667,61 @@ mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn idle_sharing_expires_unopened_waits_for_uploads_and_returns_to_capture() {
+        let state = State::new();
+        let ui = Ui {
+            state: state.clone(),
+            #[cfg(windows)]
+            window: None,
+            #[cfg(windows)]
+            notifications: None,
+        };
+        ui.ready(
+            "Test",
+            "http://test.local/".into(),
+            "http://192.168.1.2/".into(),
+        )
+        .unwrap();
+        {
+            let mut view = state.view.lock().unwrap();
+            view.busy = true;
+            view.cloud_settings.stop_sharing_when_idle = true;
+            view.cloud_settings.share_idle_minutes = 1;
+            view.share_last_activity =
+                Some(std::time::SystemTime::now() - std::time::Duration::from_secs(61));
+        }
+        assert!(state.share_idle_expired());
+        assert!(!state.image_expired()); // independent of phone opening/deletion
+        let permit = state.incoming_uploads.acquire().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), ui.idle_timeout())
+                .await
+                .is_err()
+        );
+        state.record_share_activity(); // completed transfer starts a fresh idle period
+        drop(permit);
+        assert!(!state.share_idle_expired());
+        {
+            let mut view = state.view.lock().unwrap();
+            view.share_last_activity =
+                Some(std::time::SystemTime::now() - std::time::Duration::from_secs(61));
+            view.cloud_settings.stop_sharing_when_idle = false;
+        }
+        assert!(!state.share_idle_expired());
+        state
+            .view
+            .lock()
+            .unwrap()
+            .cloud_settings
+            .stop_sharing_when_idle = true;
+        ui.idle_timeout().await;
+        ui.status("Sharing timed out. Ready for another capture.", false);
+        let view = state.view.lock().unwrap();
+        assert!(!view.busy);
+        assert!(view.qr.is_none() && view.url.is_empty());
+        assert!(view.share_last_activity.is_none());
+    }
     #[cfg(windows)]
     #[test]
     fn qr_readiness_starts_a_fresh_toast_lifetime_for_either_capture_mode() {

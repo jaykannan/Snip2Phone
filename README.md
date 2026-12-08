@@ -100,3 +100,7 @@ See [Windows testing](docs/WINDOWS_TESTING.md), [architecture](docs/ARCHITECTURE
 ## License
 
 MIT; see [LICENSE](LICENSE).
+
+Sharing ends after **5 minutes without activity** by default, including shares nobody opens and receive-only sessions. Change or disable this under **Sharing timeout → Stop sharing when idle** (1, 5, 15 or 60 minutes). Phone requests and completed transfers restart the timer; active uploads finish before expiry. Sleep time counts, so stale sharing closes after resume. The app clears the QR and returns to capture/listening in the current Snip2Phone or Tool2Phone mode. This is separate from file deletion: unopened synced copies and received files remain protected by their existing rules, and closing the cloud UI does not revoke a provider link.
+
+Tray recovery after Explorer/taskbar recreation retries quietly without bringing the app forward. Explicit Open and capture still show the window; initial tray creation failure keeps the app accessible.

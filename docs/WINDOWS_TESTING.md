@@ -91,3 +91,11 @@ Automated loopback HTTP checks cover both mode-specific destinations, image/vide
 Manual checks: select each mode, configure or reset its receive directory, click Receive from phone, scan the QR and send a photo, a real video and a text note. Confirm progress and receipts on the phone, the last receipt/reveal action on the PC, exact destination and retained files after Quit/restart. Repeat from a normal outgoing screenshot page to check both directions together. Test phone paste/drag-and-drop where supported, redirected Windows folders, low disk/permission failures and a stopped transfer. Receive-only sessions should show no screenshot preview/download and should not offer cloud fallback.
 
 Validation: 50 release tests passed (one public-network test ignored), including a separate repeat with a 3 MB video payload in both modes to verify uploads bypass the usual 2 MB extractor limit. Release Clippy with warnings denied, browser JavaScript syntax checks and the rebuilt Windows EXE passed. Real phone photo/video picking and transfer still need manual verification.
+
+## Resume and idle sharing
+
+Regression checks cover quiet tray recovery without a show-window request, migration/persistence/bounds for idle settings, expiry before any phone opens the image, activity renewal, disabled expiry, active-upload deferral and clearing the sharing UI for another capture. The idle policy is independent from post-open file deletion.
+
+Manual checks: hide the app to the tray, suspend/resume Windows and confirm it remains hidden and the tray icon is reachable; repeat after restarting Explorer. Set Sharing timeout to 1 minute, capture but do not scan, then verify the server stops, the QR disappears and capture is available. Repeat in Tool2Phone and receive-only mode, with a phone request before expiry and an upload spanning the deadline. Suspend beyond the deadline and check expiry after resume. Disable the option and confirm sharing remains available. Cloud timeout closes the local UI without promising to revoke a provider URL or delete an unopened copy. Standby itself is not triggered by automated tests.
+
+Validation: 54 release tests passed (one network test ignored), release Clippy with warnings denied passed, and the Windows EXE rebuilt successfully. Visual standby/resume behavior remains a manual check.
